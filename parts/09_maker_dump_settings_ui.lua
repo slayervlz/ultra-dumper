@@ -9,8 +9,8 @@ Maker.ui = {
 
 function Maker.updateInfo()
     if Maker.ui.info then
-        Maker.ui.info.Text = string.format("%d selected  /  %d scored  /  %d remotes",
-            Maker.selectedCount(), #Maker.state.items, Maker.state.totalRemotes or 0)
+        Maker.ui.info.Text = string.format("%d selected  /  %d candidates  /  %d remotes  /  %d filtered",
+            Maker.selectedCount(), #Maker.state.items, Maker.state.totalRemotes or 0, Maker.state.skippedRemotes or 0)
     end
 end
 
@@ -43,8 +43,14 @@ function Maker.makePickRow(scroll, order, index, item)
         align = Enum.TextXAlignment.Right,
         color = (item.score or 0) > 0 and UI.THEME.good or UI.THEME.muted,
     })
-    local last = Spy.state.lastByRemote[item.inst]
-    local sub = item.path .. (last and ("  |  spied " .. tostring(last.method)) or "")
+    local tags = {}
+    if item.spyHit then tags[#tags + 1] = "spied" end
+    if item.argsKnown then
+        tags[#tags + 1] = "args captured"
+    elseif item.spied then
+        tags[#tags + 1] = "no args"
+    end
+    local sub = item.path .. (#tags > 0 and ("  |  " .. table.concat(tags, ", ")) or "")
     UI.label(row, sub, UDim2.new(0, 38, 0, 19), UDim2.new(1, -46, 0, 15), {
         textSize = 10,
         color = UI.THEME.muted,
@@ -71,7 +77,7 @@ function Maker.renderList()
         return
     end
     if #Maker.state.items == 0 then
-        UI.label(list, "No RemoteEvent / RemoteFunction remotes were found in this game.", UDim2.new(0, 0, 0, 0), UDim2.new(1, 0, 0, 40), {
+        UI.label(list, "No farm-like server remotes matched.\nEnable Remotes > Spy: ON, trigger the game's actions once, then press Scan & Score again.\nBindables, Roblox internals and PlayerGui remotes are filtered out.", UDim2.new(0, 0, 0, 0), UDim2.new(1, 0, 0, 76), {
             textSize = 12,
             color = UI.THEME.muted,
             wrap = true,
@@ -89,7 +95,7 @@ end
 function Maker.scanUI()
     UI.setStatus("Scoring remotes for auto farm...")
     task.spawn(function()
-        local ok, pool, total = pcall(Maker.analyze)
+        local ok, pool, total, skipped = pcall(Maker.analyze)
         if not ALIVE then return end
         if not ok then
             UI.setStatus("Auto Maker scan failed: " .. tostring(pool))
@@ -97,11 +103,14 @@ function Maker.scanUI()
             return
         end
         Maker.renderList()
-        UI.setStatus(string.format("Auto Maker: %d candidates from %d remotes, %d selected", pool, total, Maker.selectedCount()))
+        UI.setStatus(string.format("Auto Maker: %d candidates / %d remotes (%d filtered), %d selected", pool, total, skipped or 0, Maker.selectedCount()))
         if pool == 0 then
-            UI.notify("No candidates", "No remotes matched the farm heuristics", "warn")
+            UI.notify("No candidates", "Turn Remotes > Spy: ON, trigger gameplay actions once, then Scan & Score", "warn")
         else
-            UI.notify("Remotes scored", string.format("%d candidates, top %d selected", pool, Maker.selectedCount()), "ok")
+            UI.notify("Remotes scored", string.format("%d candidates, top %d auto-selected (score %d+)", pool, Maker.selectedCount(), AUTO_SELECT_MIN_SCORE), "ok")
+            if Maker.selectedCount() == 0 then
+                UI.notify("Nothing auto-selected", "Scores are below " .. tostring(AUTO_SELECT_MIN_SCORE) .. ". Enable spy, trigger actions, or tick picks manually.", "warn")
+            end
         end
     end)
 end
@@ -155,19 +164,19 @@ function Maker.buildUI(page)
     })
     Maker.ui.info = info
 
-    UI.label(page, "Spy captures real args first (Remotes tab > Spy: ON), then Scan & Score ranks remotes. Tick picks (max 25), press Generate -> saves autofarm_generated.lua, copies to clipboard, previews on the right.",
-        UDim2.new(0, 0, 0, 62), UDim2.new(1, 0, 0, 30), {
+    UI.label(page, "Spy captures real args first (Remotes tab > Spy: ON). Scan & Score keeps only server remotes, filters Roblox internals / PlayerGui / Bindables, auto-selects up to " .. tostring(MAX_AUTO_SELECTED_REMOTES) .. " with score " .. tostring(AUTO_SELECT_MIN_SCORE) .. "+. Tick picks (max " .. tostring(MAX_SELECTED_REMOTES) .. ") then Generate -> autofarm_generated.lua + clipboard + preview.",
+        UDim2.new(0, 0, 0, 62), UDim2.new(1, 0, 0, 44), {
             textSize = 11,
             color = UI.THEME.muted,
             wrap = true,
         })
 
-    local list = UI.scroll(page, UDim2.new(0, 0, 0, 96), UDim2.new(0, 346, 0, 384), { gap = 3 })
+    local list = UI.scroll(page, UDim2.new(0, 0, 0, 110), UDim2.new(0, 346, 0, 364), { gap = 3 })
     Maker.ui.list = list
 
-    local preview = UI.textView(page, UDim2.new(0, 354, 0, 96), UDim2.new(0, 364, 0, 384))
+    local preview = UI.textView(page, UDim2.new(0, 354, 0, 110), UDim2.new(0, 364, 0, 364))
     Maker.ui.preview = preview
-    preview.set("-- Auto Maker\n-- 1. Optional: Remotes tab > Spy: ON, play the game so real args are captured\n-- 2. Press Scan & Score\n-- 3. Tick / untick remotes (max " .. tostring(MAX_SELECTED_REMOTES) .. ")\n-- 4. Press Generate Auto Farm\n--    -> UltraDumper/" .. T.placeId() .. "/autofarm_generated.lua\n--    -> copied to clipboard + previewed here")
+    preview.set("-- Auto Maker\n-- 1. Remotes tab > Spy: ON, then play / trigger the action once per remote\n-- 2. Press Scan & Score (filters internal / PlayerGui / Bindables; auto-selects top " .. tostring(MAX_AUTO_SELECTED_REMOTES) .. " scoring " .. tostring(AUTO_SELECT_MIN_SCORE) .. "+)\n-- 3. Tick / untick remotes (max " .. tostring(MAX_SELECTED_REMOTES) .. ")\n-- 4. Press Generate Auto Farm\n--    -> UltraDumper/" .. T.placeId() .. "/autofarm_generated.lua\n--    -> copied to clipboard + previewed here\n-- Entries with no captured args are marked in the generated panel.")
 
     Maker.onChanged = function()
         Maker.renderList()

@@ -1,5 +1,5 @@
 --[[
-    Ultra Dumper v1.0.0
+    Ultra Dumper v1.1.0
     Dex-style game explorer + script dumper + remote spy + auto-farm script maker.
 
     Tabs:
@@ -19,7 +19,7 @@ local UserInputService = game:GetService("UserInputService")
 local TweenService = game:GetService("TweenService")
 local HttpService = game:GetService("HttpService")
 
-local SCRIPT_VERSION = "1.0.0"
+local SCRIPT_VERSION = "1.1.0"
 local TOGGLE_KEY = Enum.KeyCode.RightShift
 local OUTPUT_ROOT = "UltraDumper"
 local MAX_TREE_ROWS = 400
@@ -36,6 +36,8 @@ local MAX_ARGS_DEPTH = 6
 local MAX_ARGS_STRING = 2000
 local MAX_TABLE_ITEMS = 24
 local MAX_SELECTED_REMOTES = 25
+local MAX_AUTO_SELECTED_REMOTES = 12
+local AUTO_SELECT_MIN_SCORE = 3
 local MAX_MAKER_ROWS = 80
 
 local T = {}

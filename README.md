@@ -59,24 +59,29 @@ Re-running the script tears down the previous instance first through `getgenv().
 
 ### Auto Maker
 
-- Scores discovered remotes using farm-related name tokens, class bonuses, and spy hits.
-- Select up to 25 remotes, then generate a standalone auto-farm starter script.
+- Only server remotes are candidates: `RemoteEvent`, `RemoteFunction`, `UnreliableRemoteEvent`.
+- Filtered out before scoring: `BindableEvent` / `BindableFunction`, and anything under `RobloxReplicatedStorage`, `CoreGui`, `PlayerGui`, `PlayerScripts`, `StarterGui`, `StarterPack`, or `StarterPlayer`.
+- Scores discovered remotes using farm-related name tokens, class bonuses, negative keywords (internal services, chat, moderation, profiles, parties, integrity checks), and spy hits.
+- A remote stays in the candidate list only when it has a positive keyword hit or a captured server call (spy hit) and its score is above zero.
+- Auto-selects up to 12 remotes with score 3 or higher. Manual selection cap stays 25.
 - The generated script is saved to `autofarm_generated.lua`, copied to the clipboard, and previewed.
 - Generated script includes:
   - Draggable dark panel with `START` / `STOP`.
   - Per-remote `ON` / `OFF` and interval `-` / `+` buttons.
-  - Replay of the last spied arguments for each remote.
+  - Replay of the last spied arguments for each remote; entries without captured args are labelled `no captured args` in the panel.
+  - `hasArgs` and `argsSource` per entry, plus an `Args captured: X / N` header line.
   - Starts stopped by default (`StartEnabled = false` in `CONFIG`).
+- Generating while some entries have no captured args raises a warning toast naming how many are empty.
 
 Recommended flow:
 
-1. Open **Remotes**, turn **Spy: ON**, then play the game so real remote calls and arguments are captured.
+1. Open **Remotes**, turn **Spy: ON**, then play the game and trigger each action (hit, collect, buy, etc.) once so real remote calls and arguments are captured.
 2. Open **Auto Maker**, press **Scan & Score**.
-3. Tick / untick remotes (max 25).
+3. Check the auto-selected picks; tick / untick remotes (max 25). Prefer entries tagged `args captured` or `spied`.
 4. Press **Generate Auto Farm**.
 5. Paste the copied script into your executor when you want to run it, or load `autofarm_generated.lua` from your executor workspace.
 
-Without spy data, the generator still produces a working starter wired to the selected remotes, but arguments are sent as empty.
+Without spy data, name heuristics still rank remotes, but most entries fire with empty arguments and gameplay remotes that validate arguments will reject or ignore them. Let spy capture the call first.
 
 ### Dump
 
@@ -134,14 +139,14 @@ If the executor has no `writefile`, the explorer, previews, clipboard copy, and 
 - Tree rows: 400 visible; search: 300 results; tree dump: 50,000 nodes / 8 MiB.
 - Script scan: 250,000 visited instances; per-script cache: 1 MiB; total cache: 16 MiB; `all_scripts.txt`: 16 MiB.
 - Spy: 400 calls kept in memory; argument strings capped at 2,000 chars; nesting depth 6; 24 table items.
-- Auto Maker: 80 scored candidates; 25 selected remotes.
+- Auto Maker: 80 scored candidates; auto-select up to 12 with score 3+; manual selection cap 25 remotes.
 - Output previews: 60,000 chars in the GUI. Files keep their full content up to the caps above.
 
 ## Notes
 
 - Protected scripts may not decompile depending on the executor; failed entries are listed with the reason in `scripts_index.txt`.
 - Remotes fired before the spy hook is installed are not captured.
-- The auto-farm generator produces a starter wired to discovered remotes. Game-specific logic (required argument order, cooldowns, validation, quest progression) still has to be adjusted if a game rejects repeated calls.
+- The auto-farm generator produces a starter wired to discovered remotes. Arguments come from the last spied call per remote; if you never triggered the action while Spy was ON, the entry has no args and likely no-ops on the server. Game-specific cooldowns and quest progression still apply.
 - Syntax checks: `ultra_dumper.lua` and the generated auto-farm template both parse with Lua 5.3 / Luau-compatible syntax. Runtime behavior depends on the executor and game; no Roblox client was available in the build environment.
 
 ## Repository layout

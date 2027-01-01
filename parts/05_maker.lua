@@ -5,24 +5,43 @@ Maker.state = {
     scanned = false,
     items = {},
     totalRemotes = 0,
+    skippedRemotes = 0,
     preview = "",
     generated = false,
     generatedCode = "",
 }
 
+-- Only real server remotes are farm candidates. Bindables are client-side only.
+Maker.ALLOWED_CLASSES = {
+    RemoteEvent = true,
+    RemoteFunction = true,
+    UnreliableRemoteEvent = true,
+}
+
+-- Subtrees owned by Roblox internals or client-only GUI containers.
+Maker.EXCLUDED_SEGMENTS = {
+    RobloxReplicatedStorage = true,
+    CoreGui = true,
+    PlayerGui = true,
+    PlayerScripts = true,
+    StarterGui = true,
+    StarterPack = true,
+    StarterPlayer = true,
+}
+
 Maker.POSITIVE = {
     { "reward", 6 }, { "claim", 6 }, { "collect", 5 }, { "cash", 5 }, { "coin", 4 }, { "gem", 4 },
     { "spin", 5 }, { "daily", 5 }, { "quest", 4 }, { "gift", 4 }, { "bonus", 5 }, { "redeem", 5 },
-    { "open", 3 }, { "crate", 4 }, { "chest", 4 }, { "egg", 4 }, { "hatch", 4 }, { "pet", 3 },
+    { "crate", 4 }, { "chest", 4 }, { "egg", 4 }, { "hatch", 4 }, { "pet", 3 },
     { "farm", 5 }, { "harvest", 5 }, { "mine", 4 }, { "attack", 4 }, { "hit", 3 }, { "damage", 3 },
     { "click", 3 }, { "tap", 3 }, { "earn", 4 }, { "win", 3 }, { "rebirth", 5 }, { "sell", 4 },
     { "deposit", 3 }, { "withdraw", 3 }, { "upgrade", 3 }, { "train", 3 }, { "auto", 4 },
     { "idle", 3 }, { "work", 3 }, { "fish", 4 }, { "catch", 4 }, { "fight", 3 }, { "boss", 3 },
-    { "vote", 3 }, { "start", 2 }, { "join", 2 }, { "play", 2 }, { "action", 2 }, { "event", 2 },
-    { "store", 2 }, { "shop", 2 }, { "buy", 1 }, { "spawn", 2 }, { "timer", 2 }, { "boost", 3 },
-    { "power", 3 }, { "speed", 2 }, { "jump", 2 }, { "zone", 2 }, { "leave", 1 }, { "equip", 2 },
+    { "vote", 3 }, { "start", 2 }, { "play", 2 }, { "action", 2 }, { "event", 2 },
+    { "spawn", 2 }, { "timer", 2 }, { "boost", 3 },
+    { "power", 3 }, { "speed", 2 }, { "jump", 2 }, { "zone", 2 }, { "equip", 2 },
     { "clicked", 3 }, { "gain", 3 }, { "resource", 3 }, { "wood", 3 }, { "crop", 3 }, { "seed", 3 },
-    { "plant", 4 }, { "water", 3 }, { "hatch", 4 }, { "level", 2 }, { "xp", 3 }, { "progress", 2 },
+    { "plant", 4 }, { "water", 3 }, { "level", 2 }, { "xp", 3 }, { "progress", 2 },
 }
 
 Maker.NEGATIVE = {
@@ -33,6 +52,9 @@ Maker.NEGATIVE = {
     { "internal", 3 }, { "system", 3 }, { "feedback", 4 }, { "delete", 4 }, { "reset", 2 },
     { "settings", 3 }, { "config", 3 }, { "error", 3 }, { "ping", 4 }, { "heartbeat", 4 },
     { "spam", 4 }, { "hack", 4 }, { "exploit", 4 },
+    { "referred", 10 }, { "integrity", 10 }, { "device", 8 }, { "camera", 8 }, { "capability", 8 },
+    { "profile", 6 }, { "block", 8 }, { "party", 8 }, { "details", 6 }, { "localization", 10 },
+    { "processor", 8 }, { "capture", 8 }, { "asset", 6 }, { "sender", 6 },
 }
 
 function Maker.tokenize(str)
@@ -54,14 +76,36 @@ function Maker.wordHas(token, kw)
     return false
 end
 
+function Maker.isEligibleRemote(item)
+    if not Maker.ALLOWED_CLASSES[item.class or ""] then
+        return false
+    end
+    for _, seg in ipairs(item.segments or {}) do
+        if Maker.EXCLUDED_SEGMENTS[seg] then
+            return false
+        end
+    end
+    return true
+end
+
+function Maker.argsFromLast(last)
+    if last and last.complete and type(last.argsCode) == "string" and last.argsCode ~= "" then
+        return last.argsCode
+    end
+    return ""
+end
+
 function Maker.scoreItem(item)
-    local tokens = Maker.tokenize(item.path .. " " .. tostring(item.class or ""))
+    -- Path only: class names like RemoteEvent would otherwise add a phantom "event" hit.
+    local tokens = Maker.tokenize(item.path)
     local score = 0
+    local positiveHits = 0
     for _, pair in ipairs(Maker.POSITIVE) do
         local kw = pair[1]
         for _, tok in ipairs(tokens) do
             if Maker.wordHas(tok, kw) then
                 score = score + pair[2]
+                positiveHits = positiveHits + 1
                 break
             end
         end
@@ -77,60 +121,83 @@ function Maker.scoreItem(item)
     end
     if item.class == "RemoteEvent" then
         score = score + 2
+    elseif item.class == "RemoteFunction" then
+        score = score + 1
     elseif item.class == "UnreliableRemoteEvent" then
         score = score + 1
     elseif item.class == "BindableEvent" or item.class == "BindableFunction" then
         score = score - 4
     end
     local last = Spy.state.lastByRemote[item.inst]
+    local spyHit = false
+    local argsKnown = false
     if last then
         if last.method == "FireServer" or last.method == "InvokeServer" then
             score = score + 5
+            spyHit = true
         end
         if last.complete then
             score = score + 2
         end
+        argsKnown = Maker.argsFromLast(last) ~= ""
     end
-    return score
+    return score, positiveHits, spyHit, argsKnown
 end
 
 function Maker.analyze()
     local remoteItems = Remotes.scan()
     local scored = {}
+    local skipped = 0
     for _, r in ipairs(remoteItems) do
         local item = { inst = r.inst, path = r.path, segments = r.segments, class = r.class }
-        item.score = Maker.scoreItem(item)
-        scored[#scored + 1] = item
+        if Maker.isEligibleRemote(item) then
+            local score, positiveHits, spyHit, argsKnown = Maker.scoreItem(item)
+            item.score = score
+            item.positiveHits = positiveHits
+            item.spyHit = spyHit
+            item.argsKnown = argsKnown
+            item.spied = Spy.state.lastByRemote[r.inst] ~= nil
+            if score > 0 and (spyHit or positiveHits > 0) then
+                scored[#scored + 1] = item
+            end
+        else
+            skipped = skipped + 1
+        end
     end
     table.sort(scored, function(a, b)
         if a.score == b.score then
+            if a.spyHit ~= b.spyHit then
+                return a.spyHit
+            end
+            if a.argsKnown ~= b.argsKnown then
+                return a.argsKnown
+            end
             return a.path < b.path
         end
         return a.score > b.score
     end)
     local pool = {}
     for _, it in ipairs(scored) do
-        if it.score > 0 and #pool < MAX_MAKER_ROWS then
+        if #pool < MAX_MAKER_ROWS then
             pool[#pool + 1] = it
         end
     end
-    if #pool == 0 then
-        for _, it in ipairs(scored) do
-            if (it.class == "RemoteEvent" or it.class == "RemoteFunction") and #pool < MAX_MAKER_ROWS then
-                pool[#pool + 1] = it
-            end
+    local autoSelected = 0
+    for _, it in ipairs(pool) do
+        it.selected = false
+        if autoSelected < MAX_AUTO_SELECTED_REMOTES and it.score >= AUTO_SELECT_MIN_SCORE then
+            it.selected = true
+            autoSelected = autoSelected + 1
         end
-    end
-    for i, it in ipairs(pool) do
-        it.selected = i <= MAX_SELECTED_REMOTES
     end
     Maker.state.items = pool
     Maker.state.scanned = true
     Maker.state.totalRemotes = #remoteItems
+    Maker.state.skippedRemotes = skipped
     if Maker.onChanged then
         pcall(Maker.onChanged)
     end
-    return #pool, #remoteItems
+    return #pool, #remoteItems, skipped
 end
 
 function Maker.selectedCount()
@@ -160,8 +227,16 @@ function Maker.toggle(index)
 end
 
 function Maker.selectTop()
-    for i, it in ipairs(Maker.state.items) do
-        it.selected = i <= MAX_SELECTED_REMOTES
+    for _, it in ipairs(Maker.state.items) do
+        it.selected = false
+    end
+    local count = 0
+    for _, it in ipairs(Maker.state.items) do
+        if count >= MAX_AUTO_SELECTED_REMOTES then break end
+        if (it.score or 0) >= AUTO_SELECT_MIN_SCORE then
+            it.selected = true
+            count = count + 1
+        end
     end
     if Maker.onChanged then
         pcall(Maker.onChanged)
@@ -213,11 +288,7 @@ function Maker.pickMethod(item)
             valid = (last.method == "Invoke")
         end
         if valid then
-            local argsSource = ""
-            if last.complete and type(last.argsCode) == "string" then
-                argsSource = last.argsCode
-            end
-            return last.method, argsSource
+            return last.method, Maker.argsFromLast(last)
         end
     end
     return default, ""
@@ -274,6 +345,7 @@ for i = 1, #REMOTES do
             path = def.path,
             method = def.method,
             interval = def.interval or CONFIG.DefaultInterval,
+            hasArgs = def.hasArgs == true,
             enabled = true,
             argFn = compileArgs(def.argsSource),
             nextAt = 0,
@@ -427,6 +499,7 @@ if #State.entries == 0 then
 end
 
 for i, e in ipairs(State.entries) do
+    local entry = e
     local row = new("Frame", {
         Size = UDim2.new(1, 0, 0, 32),
         BackgroundColor3 = Color3.fromRGB(30, 34, 50),
@@ -451,7 +524,7 @@ for i, e in ipairs(State.entries) do
     new("UICorner", { CornerRadius = UDim.new(0, 6) }, enabledBtn)
 
     new("TextLabel", {
-        Text = e.name,
+        Text = entry.name,
         Font = Enum.Font.Gotham,
         TextSize = 12,
         TextColor3 = Color3.fromRGB(235, 240, 250),
@@ -503,20 +576,20 @@ for i, e in ipairs(State.entries) do
     new("UICorner", { CornerRadius = UDim.new(0, 6) }, plusBtn)
 
     local function paintRow()
-        enabledBtn.Text = e.enabled and "ON" or "OFF"
-        enabledBtn.BackgroundColor3 = e.enabled and Color3.fromRGB(40, 150, 100) or Color3.fromRGB(70, 75, 95)
-        metaLabel.Text = string.format("%s  %.2fs", e.method, e.interval)
+        enabledBtn.Text = entry.enabled and "ON" or "OFF"
+        enabledBtn.BackgroundColor3 = entry.enabled and Color3.fromRGB(40, 150, 100) or Color3.fromRGB(70, 75, 95)
+        metaLabel.Text = string.format("%s  %.2fs%s", entry.method, entry.interval, entry.hasArgs and "" or "  no captured args")
     end
     enabledBtn.MouseButton1Click:Connect(function()
-        e.enabled = not e.enabled
+        entry.enabled = not entry.enabled
         paintRow()
     end)
     minusBtn.MouseButton1Click:Connect(function()
-        e.interval = math.max(CONFIG.MinInterval, e.interval - 0.1)
+        entry.interval = math.max(CONFIG.MinInterval, entry.interval - 0.1)
         paintRow()
     end)
     plusBtn.MouseButton1Click:Connect(function()
-        e.interval = math.min(CONFIG.MaxInterval, e.interval + 0.1)
+        entry.interval = math.min(CONFIG.MaxInterval, entry.interval + 0.1)
         paintRow()
     end)
     paintRow()
@@ -624,15 +697,30 @@ local CONFIG = {
 local REMOTES = {
 ]==]
 
+function Maker.countWithArgs(entries)
+    local count = 0
+    for i = 1, #entries do
+        local _, argsSource = Maker.pickMethod(entries[i])
+        if argsSource ~= "" then
+            count = count + 1
+        end
+    end
+    return count
+end
+
 function Maker.buildScript(entries)
     local parts = {}
+    local withArgs = Maker.countWithArgs(entries)
     parts[#parts + 1] = "--[[\n"
     parts[#parts + 1] = "    Ultra Auto Farm - generated by Ultra Dumper v" .. SCRIPT_VERSION .. "\n"
     parts[#parts + 1] = "    Place: " .. T.placeId() .. "\n"
     parts[#parts + 1] = "    Generated: " .. T.timestamp() .. "\n"
     parts[#parts + 1] = "    Entries: " .. tostring(#entries) .. "\n"
+    parts[#parts + 1] = "    Args captured: " .. tostring(withArgs) .. " / " .. tostring(#entries)
+        .. " (entries marked no captured args fire with no arguments)\n"
     parts[#parts + 1] = "    Starts STOPPED. Press START on the panel to run, per-remote ON/OFF and -/+ interval.\n"
-    parts[#parts + 1] = "    When remote spy captured a call, the last args are replayed on every fire.\n"
+    parts[#parts + 1] = "    Run Ultra Dumper > Remotes > Spy: ON, trigger each action once, then Scan & Score again\n"
+    parts[#parts + 1] = "    so every entry carries the last spied arguments.\n"
     parts[#parts + 1] = "]]\n"
     parts[#parts + 1] = Maker.HEAD
     for i = 1, #entries do
@@ -643,6 +731,7 @@ function Maker.buildScript(entries)
             .. ", path = " .. T.luaValue(e.segments or {}, 0, {})
             .. ", method = " .. T.luaQuote(method)
             .. ", interval = " .. string.format("%.2f", interval)
+            .. ", hasArgs = " .. tostring(argsSource ~= "")
             .. ", argsSource = " .. T.luaQuote(argsSource)
             .. " },"
         parts[#parts + 1] = line .. "\n"
@@ -665,6 +754,8 @@ function Maker.generate()
         UI.notify("Nothing selected", "Run Analyze first, then tick at least one remote", "warn")
         return false
     end
+    local withArgs = Maker.countWithArgs(selected)
+    local missingArgs = #selected - withArgs
     local code = Maker.buildScript(selected)
     Maker.state.generated = true
     Maker.state.generatedCode = code
@@ -679,11 +770,16 @@ function Maker.generate()
         local okC = pcall(setclipboard, code)
         copied = okC
     end
-    Dump.logLine(string.format("[maker] generated %d remotes, %d bytes, saved=%s copied=%s%s",
-        #selected, #code, tostring(saved), tostring(copied), saved and "" or (" (" .. tostring(saveErr or "no writefile") .. ")")))
+    Dump.logLine(string.format("[maker] generated %d remotes (%d with args), %d bytes, saved=%s copied=%s%s",
+        #selected, withArgs, #code, tostring(saved), tostring(copied), saved and "" or (" (" .. tostring(saveErr or "no writefile") .. ")")))
     UI.notify("Auto farm generated",
-        string.format("%d remotes | %s | %s", #selected, saved and "saved to autofarm_generated.lua" or "not saved", copied and "copied" or "clipboard failed"),
+        string.format("%d remotes, %d with args | %s | %s", #selected, withArgs, saved and "saved to autofarm_generated.lua" or "not saved", copied and "copied" or "clipboard failed"),
         "ok")
+    if missingArgs > 0 then
+        UI.notify("Missing spy args",
+            string.format("%d of %d entries have no captured args. Remotes > Spy: ON, trigger the action, then Scan & Score again.", missingArgs, #selected),
+            "warn")
+    end
     if Maker.onGenerated then
         pcall(Maker.onGenerated)
     end
