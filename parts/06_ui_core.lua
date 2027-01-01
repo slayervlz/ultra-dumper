@@ -231,8 +231,9 @@ function UI.textView(parent, position, size)
     local view = { frame = sf, box = box }
     function view.set(text)
         local s = tostring(text or "")
-        if #s > MAX_PREVIEW then
-            s = string.sub(s, 1, MAX_PREVIEW) .. "\n\n-- [[Ultra Dumper: preview truncated at " .. tostring(MAX_PREVIEW) .. " chars]]"
+        local cap = Config.maxPreview or 250000
+        if #s > cap then
+            s = string.sub(s, 1, cap) .. "\n\n-- [[Ultra Dumper: preview truncated at " .. tostring(cap) .. " chars]]"
         end
         box.Text = s
         sf.CanvasPosition = Vector2.new(0, 0)
@@ -464,8 +465,9 @@ function UI.build()
         bold = true,
         textSize = 18,
     })
-    UI.label(header, "v" .. SCRIPT_VERSION .. "  -  explorer  /  script dumper  /  remote spy  /  auto farm maker",
-        UDim2.new(0, 18, 0, 30), UDim2.new(0, 520, 0, 16), {
+    local capShort, capTotal = Cap.count()
+    UI.label(header, "v" .. SCRIPT_VERSION .. "  -  explorer  /  script dumper  /  remote spy  /  scanner  /  auto farm maker  -  caps " .. tostring(capShort) .. "/" .. tostring(capTotal),
+        UDim2.new(0, 18, 0, 30), UDim2.new(0, 700, 0, 16), {
             textSize = 11,
             color = THEME.muted,
         })
@@ -513,6 +515,7 @@ function UI.build()
     UI.addTabButton("Explorer", ">")
     UI.addTabButton("Scripts", "=")
     UI.addTabButton("Remotes", "<>")
+    UI.addTabButton("Scanner", "%")
     UI.addTabButton("Auto Maker", "*")
     UI.addTabButton("Dump", "v")
     UI.addTabButton("Settings", "#")
@@ -643,6 +646,7 @@ function UI.build()
         { "Explorer", Explorer.build },
         { "Scripts", Scripts.buildUI },
         { "Remotes", Remotes.buildUI },
+        { "Scanner", Scan.buildUI },
         { "Auto Maker", Maker.buildUI },
         { "Dump", Dump.buildUI },
         { "Settings", UI.buildSettings },

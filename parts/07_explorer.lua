@@ -328,7 +328,7 @@ function Explorer.renderTree()
     local order = 0
     local truncated = false
     while #stack > 0 do
-        if order >= MAX_TREE_ROWS then
+        if order >= Config.maxTreeRows then
             truncated = true
             break
         end
@@ -350,7 +350,7 @@ function Explorer.renderTree()
     end
     if truncated then
         order = order + 1
-        UI.label(scroll, ">> truncated at " .. tostring(MAX_TREE_ROWS) .. " rows - use search to find deeper nodes", UDim2.new(0, 0, 0, 0), UDim2.new(1, 0, 0, 22), {
+        UI.label(scroll, ">> truncated at " .. tostring(Config.maxTreeRows) .. " rows - use search or raise maxTreeRows in Scanner", UDim2.new(0, 0, 0, 0), UDim2.new(1, 0, 0, 22), {
             textSize = 11,
             color = UI.THEME.warn,
             LayoutOrder = order,
@@ -364,7 +364,7 @@ function Explorer.renderSearchRows()
     UI.clearScroll(scroll)
     local results = Explorer.state.searchResults
     if #results == 0 then
-        UI.label(scroll, "No matches (name / class, capped at " .. tostring(MAX_SEARCH_ROWS) .. ").", UDim2.new(0, 0, 0, 0), UDim2.new(1, 0, 0, 24), {
+        UI.label(scroll, "No matches (name / class / attr:key=val / tag: / path:, capped at " .. tostring(Config.maxSearchRows) .. ").", UDim2.new(0, 0, 0, 0), UDim2.new(1, 0, 0, 24), {
             textSize = 12,
             color = UI.THEME.muted,
             LayoutOrder = 1,
@@ -414,18 +414,34 @@ function Explorer.reveal(inst)
     local chain = {}
     local node = inst
     local guard = 0
+    local root = nil
     while node and guard < 2000 do
         chain[#chain + 1] = node
         local ok, parent = pcall(function()
             return node.Parent
         end)
         if not ok then break end
-        if parent == nil then break end
+        if parent == nil then
+            root = node
+            break
+        end
         node = parent
         guard = guard + 1
     end
     for i = 1, #chain do
         expanded[chain[i]] = true
+    end
+    -- Detached nodes are not in the game tree; still select and inspect them.
+    if root and root ~= game and not Scan.underGame(inst) then
+        Explorer.state.searchMode = false
+        Explorer.state.searchResults = {}
+        Explorer.state.searchToken = Explorer.state.searchToken + 1
+        if Explorer.state.searchBox then
+            Explorer.state.searchBox.Text = ""
+        end
+        Explorer.select(inst)
+        UI.setStatus("Detached instance: " .. T.fullName(inst))
+        return
     end
     Explorer.state.searchMode = false
     Explorer.state.searchResults = {}
@@ -446,6 +462,85 @@ function Explorer.refresh()
     UI.setStatus("Explorer refreshed")
 end
 
+-- Search grammar:
+--   plain text          -> name / class / path / tag contains
+--   name:<text>         -> instance name contains
+--   class:<text>        -> ClassName contains
+--   path:<text>         -> GetFullName contains
+--   tag:<text>          -> any CollectionService tag contains
+--   attr:<key>          -> attribute exists
+--   attr:<key>=<value>  -> attribute key matches and value contains
+--   det:                -> only detached (unparented) instances
+-- Detached instances come from getinstances/getnilinstances via Scan.walk.
+function Explorer.parseSearch(query)
+    local q = string.lower(tostring(query or ""))
+    local mode, needle = "any", q
+    local prefix, rest = string.match(q, "^(%a+):(.*)$")
+    if prefix then
+        if prefix == "name" or prefix == "class" or prefix == "path" or prefix == "tag"
+            or prefix == "attr" or prefix == "det" then
+            mode = prefix
+            needle = rest
+        end
+    end
+    local key, val = nil, nil
+    if mode == "attr" then
+        local k, v = string.match(needle, "^([^=]*)=(.*)$")
+        if k then
+            key = k
+            val = v
+        else
+            key = needle
+        end
+    end
+    return mode, needle, key, val
+end
+
+function Explorer.matchSearch(node, isDetached, mode, needle, attrKey, attrVal)
+    if mode == "det" then
+        return isDetached
+    end
+    if mode == "name" then
+        return string.find(string.lower(T.safeName(node)), needle, 1, true) ~= nil
+    end
+    if mode == "class" then
+        return string.find(string.lower(T.className(node)), needle, 1, true) ~= nil
+    end
+    if mode == "path" then
+        return string.find(string.lower(T.fullName(node)), needle, 1, true) ~= nil
+    end
+    if mode == "tag" then
+        local ok, tags = pcall(function() return node:GetTags() end)
+        if ok and type(tags) == "table" then
+            for _, tag in ipairs(tags) do
+                if string.find(string.lower(tostring(tag)), needle, 1, true) then return true end
+            end
+        end
+        return false
+    end
+    if mode == "attr" then
+        local ok, attrs = pcall(function() return node:GetAttributes() end)
+        if not ok or type(attrs) ~= "table" then return false end
+        for k, v in pairs(attrs) do
+            if string.find(string.lower(tostring(k)), attrKey or "", 1, true) then
+                if attrVal == nil or attrVal == "" then return true end
+                if string.find(string.lower(tostring(v)), attrVal, 1, true) then return true end
+            end
+        end
+        return false
+    end
+    if string.find(string.lower(T.safeName(node)), needle, 1, true) ~= nil then return true end
+    if string.find(string.lower(T.className(node)), needle, 1, true) ~= nil then return true end
+    if string.find(string.lower(T.fullName(node)), needle, 1, true) ~= nil then return true end
+    local ok, tags = pcall(function() return node:GetTags() end)
+    if ok and type(tags) == "table" then
+        for _, tag in ipairs(tags) do
+            if string.find(string.lower(tostring(tag)), needle, 1, true) then return true end
+        end
+    end
+    return false
+end
+
 function Explorer.search(query)
     query = tostring(query or "")
     Explorer.state.searchToken = Explorer.state.searchToken + 1
@@ -457,7 +552,7 @@ function Explorer.search(query)
         UI.setStatus("Explorer tree")
         return
     end
-    local needle = string.lower(query)
+    local mode, needle, attrKey, attrVal = Explorer.parseSearch(query)
     Explorer.state.searchMode = true
     Explorer.state.searchResults = {}
     Explorer.renderSearchRows()
@@ -469,37 +564,28 @@ function Explorer.search(query)
     UI.setStatus("Searching: " .. query)
     task.spawn(function()
         local results = {}
-        local stack = { game }
         local visited = 0
-        while #stack > 0 and #results < MAX_SEARCH_ROWS and visited < MAX_SCAN_VISITED do
-            if not ALIVE or Explorer.state.searchToken ~= token then return end
-            local node = table.remove(stack)
-            visited = visited + 1
-            if node ~= game then
-                local nameOk = string.find(string.lower(T.safeName(node)), needle, 1, true) ~= nil
-                local classOk = string.find(string.lower(T.className(node)), needle, 1, true) ~= nil
-                if nameOk or classOk then
+        local maxRows = Config.maxSearchRows
+        local stats = Scan.walk({
+            maxNodes = Config.maxVisited,
+            includeDetached = true,
+            onNode = function(node, depth, det)
+                if not ALIVE or Explorer.state.searchToken ~= token then return false end
+                visited = visited + 1
+                if #results < maxRows and Explorer.matchSearch(node, det, mode, needle, attrKey, attrVal) then
                     results[#results + 1] = node
                 end
-            end
-            local okKids, kids = pcall(function()
-                return node:GetChildren()
-            end)
-            if okKids and kids then
-                for i = #kids, 1, -1 do
-                    stack[#stack + 1] = kids[i]
-                end
-            end
-            if visited % 400 == 0 then
-                task.wait()
-            end
-        end
+                if #results >= maxRows then return false end
+                return true
+            end,
+        })
         if not ALIVE or Explorer.state.searchToken ~= token then return end
         Explorer.state.searchResults = results
         if Explorer.state.searchMode then
             Explorer.renderSearchRows()
         end
-        UI.setStatus(string.format("Search \"%s\": %d match(es) in %d instances", query, #results, visited))
+        UI.setStatus(string.format("Search \"%s\": %d match(es) in %d instances%s", query, #results, visited,
+            stats.cancelled and " (cancelled)" or (stats.capped and " (capped)" or "")))
     end)
 end
 
@@ -546,7 +632,7 @@ function Explorer.build(page)
         bold = true,
         textSize = 16,
     })
-    local searchBox = UI.textBox(page, "Search name / class - Enter", UDim2.new(0, 0, 0, 28), UDim2.fromOffset(248, 30), {
+    local searchBox = UI.textBox(page, "Search name / class / attr:key=val / tag: / det: - Enter", UDim2.new(0, 0, 0, 28), UDim2.fromOffset(248, 30), {
         onSubmit = function(text)
             Explorer.search(text)
         end,

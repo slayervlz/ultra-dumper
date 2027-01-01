@@ -1,17 +1,18 @@
 --[[
-    Ultra Dumper v1.1.0
-    Dex-style game explorer + script dumper + remote spy + auto-farm script maker.
+    Ultra Dumper v2.0.0
+    Dex-style game explorer + deep script dumper + remote spy + auto-farm script maker.
 
     Tabs:
-      Explorer   - lazy instance tree, search, inspector, attributes, tags, copy path/Lua path, teleport
-      Scripts    - scan every LuaSourceContainer, dump per-script files + scripts_index.txt + all_scripts.txt
+      Explorer   - lazy instance tree, search (name/class/attr), inspector, attributes, tags, copy path/Lua path, teleport
+      Scripts    - scan every LuaSourceContainer, dump per-script files + bytecode + scripts_index.txt + all_scripts.txt
       Remotes    - remote inventory + remote spy (namecall hook), click a call to copy a runnable snippet
+      Scanner    - scan engine config, full scan, delta watcher, limits, live stats
       Auto Maker - keyword-scored remote picks, one click emits a standalone auto-farm starter script
-      Dump       - full dump, tree dump (attributes JSON + tags), remotes, spy log, capabilities
+      Dump       - full dump, tree, properties, assets, remotes (txt + json), spy log, report, capabilities
       Settings   - executor capability readout, output path, unload
 
     Syntax: plain Lua 5.3 / Luau compatible source. No external dependencies, single file.
-    Output: UltraDumper/<placeId>/... (when the executor exposes writefile)
+    Output: UltraDumper/<placeId>/... and UltraDumper/config.json (when writefile exists)
 ]]
 
 local Players = game:GetService("Players")
@@ -19,22 +20,118 @@ local UserInputService = game:GetService("UserInputService")
 local TweenService = game:GetService("TweenService")
 local HttpService = game:GetService("HttpService")
 
-local SCRIPT_VERSION = "1.1.0"
+local SCRIPT_VERSION = "2.0.0"
 local TOGGLE_KEY = Enum.KeyCode.RightShift
 local OUTPUT_ROOT = "UltraDumper"
-local MAX_TREE_ROWS = 400
-local MAX_SEARCH_ROWS = 300
-local MAX_SPY_CALLS = 400
-local MAX_PREVIEW = 60000
-local MAX_SCRIPT_CACHE = 16 * 1024 * 1024
-local MAX_SCRIPT_BYTES = 1024 * 1024
-local MAX_ALL_SCRIPTS_BYTES = 16 * 1024 * 1024
-local MAX_TREE_NODES = 50000
-local MAX_TREE_TEXT = 8 * 1024 * 1024
-local MAX_SCAN_VISITED = 250000
-local MAX_ARGS_DEPTH = 6
-local MAX_ARGS_STRING = 2000
-local MAX_TABLE_ITEMS = 24
+
+-- Runtime tunables. Persistent copy lives in UltraDumper/config.json.
+-- Every cap here is enforced on both the scan side and the dump side.
+local Config = {
+    fastScan = true,
+    includeDetached = true,
+    storeBytecode = true,
+    maxVisited = 800000,
+    maxDepth = 128,
+    detachedLimit = 5000,
+    snapshotTtl = 4,
+    maxScriptBytes = 4 * 1024 * 1024,
+    maxScriptCache = 64 * 1024 * 1024,
+    maxAllScriptsBytes = 64 * 1024 * 1024,
+    maxBytecodeBytes = 2 * 1024 * 1024,
+    maxTreeNodes = 500000,
+    maxTreeText = 64 * 1024 * 1024,
+    maxPropertyRows = 250000,
+    maxPropertyText = 64 * 1024 * 1024,
+    maxAssetRefs = 250000,
+    maxSpyCalls = 2000,
+    maxArgsString = 8000,
+    maxTableItems = 64,
+    maxArgsDepth = 10,
+    maxPreview = 250000,
+    maxTreeRows = 1200,
+    maxSearchRows = 1500,
+    watchInterval = 8,
+}
+
+Config.BOUNDS = {
+    fastScan = { "bool" },
+    includeDetached = { "bool" },
+    storeBytecode = { "bool" },
+    maxVisited = { 1000, 5000000, true },
+    maxDepth = { 4, 1024, true },
+    detachedLimit = { 0, 100000, true },
+    snapshotTtl = { 0, 120, false },
+    maxScriptBytes = { 4096, 32 * 1024 * 1024, true },
+    maxScriptCache = { 1024 * 1024, 512 * 1024 * 1024, true },
+    maxAllScriptsBytes = { 1024 * 1024, 512 * 1024 * 1024, true },
+    maxBytecodeBytes = { 4096, 32 * 1024 * 1024, true },
+    maxTreeNodes = { 1000, 5000000, true },
+    maxTreeText = { 1024 * 1024, 512 * 1024 * 1024, true },
+    maxPropertyRows = { 1000, 5000000, true },
+    maxPropertyText = { 1024 * 1024, 512 * 1024 * 1024, true },
+    maxAssetRefs = { 1000, 5000000, true },
+    maxSpyCalls = { 100, 20000, true },
+    maxArgsString = { 200, 100000, true },
+    maxTableItems = { 4, 512, true },
+    maxArgsDepth = { 1, 24, true },
+    maxPreview = { 5000, 2000000, true },
+    maxTreeRows = { 100, 5000, true },
+    maxSearchRows = { 50, 10000, true },
+    watchInterval = { 1, 300, false },
+}
+
+function Config.set(key, value)
+    local spec = Config.BOUNDS[key]
+    if not spec then return false end
+    if spec[1] == "bool" then
+        if type(value) == "string" then
+            local v = string.lower(value)
+            value = (v == "1" or v == "true" or v == "on" or v == "yes")
+        else
+            value = value == true or value == 1
+        end
+        Config[key] = value
+        return true
+    end
+    local n = tonumber(value)
+    if not n or n ~= n then return false end
+    if spec[3] then n = math.floor(n) end
+    if n < spec[1] then n = spec[1] end
+    if n > spec[2] then n = spec[2] end
+    Config[key] = n
+    return true
+end
+
+function Config.apply(tbl)
+    if type(tbl) ~= "table" then return 0 end
+    local applied = 0
+    for k, v in pairs(tbl) do
+        if Config.BOUNDS[k] and Config.set(k, v) then
+            applied = applied + 1
+        end
+    end
+    return applied
+end
+
+function Config.text()
+    return table.concat({
+        "Ultra Dumper v" .. SCRIPT_VERSION .. " config",
+        "fastScan=" .. tostring(Config.fastScan) .. "  includeDetached=" .. tostring(Config.includeDetached)
+            .. "  storeBytecode=" .. tostring(Config.storeBytecode),
+        "maxVisited=" .. Config.maxVisited .. "  maxDepth=" .. Config.maxDepth
+            .. "  detachedLimit=" .. Config.detachedLimit .. "  snapshotTtl=" .. Config.snapshotTtl .. "s",
+        "script cap=" .. Config.maxScriptBytes .. "  cache=" .. Config.maxScriptCache
+            .. "  all_scripts=" .. Config.maxAllScriptsBytes .. "  bytecode=" .. Config.maxBytecodeBytes,
+        "tree nodes=" .. Config.maxTreeNodes .. "  tree text=" .. Config.maxTreeText,
+        "property rows=" .. Config.maxPropertyRows .. "  property text=" .. Config.maxPropertyText
+            .. "  asset refs=" .. Config.maxAssetRefs,
+        "spy calls=" .. Config.maxSpyCalls .. "  args=" .. Config.maxArgsString
+            .. "  table items=" .. Config.maxTableItems .. "  args depth=" .. Config.maxArgsDepth,
+        "preview=" .. Config.maxPreview .. "  tree rows=" .. Config.maxTreeRows .. "  search rows=" .. Config.maxSearchRows
+            .. "  watch=" .. Config.watchInterval .. "s",
+    }, "\n")
+end
+
 local MAX_SELECTED_REMOTES = 25
 local MAX_AUTO_SELECTED_REMOTES = 12
 local AUTO_SELECT_MIN_SCORE = 3
@@ -43,6 +140,7 @@ local MAX_MAKER_ROWS = 80
 local T = {}
 local FS = {}
 local Cap = {}
+local Scan = {}
 local Scripts = {}
 local Dump = {}
 local Remotes = {}
@@ -126,6 +224,13 @@ function T.safeName(inst)
     return "?"
 end
 
+function T.hasTagged(inst, className)
+    local ok, res = pcall(function()
+        return inst:IsA(className)
+    end)
+    return ok and res == true
+end
+
 function T.pathSegments(inst)
     if not inst or inst == game then return {} end
     local chain = {}
@@ -164,6 +269,49 @@ function T.packArgs(...)
     return { n = select("#", ...), ... }
 end
 
+-- Sampled FNV-style hash: fast on multi-megabyte sources, good enough to spot
+-- identical script copies without walking every byte.
+function T.hashString(s)
+    s = tostring(s or "")
+    local len = #s
+    local h = 5381
+    local function mix(byte)
+        h = (h * 33 + byte) % 4294967296
+    end
+    local head = math.min(len, 4096)
+    for i = 1, head do mix(string.byte(s, i)) end
+    if len > head then
+        local mid = math.floor(len / 2) - 2048
+        if mid < 1 then mid = 1 end
+        local midEnd = math.min(mid + 4095, len)
+        for i = mid, midEnd do mix(string.byte(s, i)) end
+        for i = math.max(1, len - 4095), len do mix(string.byte(s, i)) end
+    end
+    mix(len % 251)
+    -- Manual hex: %x errors when h lands on a float subtype (Lua 5.3 semantics).
+    local digits = "0123456789abcdef"
+    local out = {}
+    local n = h % 4294967296
+    for i = 8, 1, -1 do
+        local d = n % 16
+        out[i] = string.sub(digits, d + 1, d + 1)
+        n = (n - d) / 16
+    end
+    return table.concat(out)
+end
+
+function T.escapeField(s, maxLen)
+    s = tostring(s or "")
+    s = string.gsub(s, "\\", "\\\\")
+    s = string.gsub(s, "\t", "\\t")
+    s = string.gsub(s, "\n", "\\n")
+    s = string.gsub(s, "\r", "\\r")
+    if maxLen and #s > maxLen then
+        s = string.sub(s, 1, maxLen) .. "..."
+    end
+    return s
+end
+
 function T.luaValue(v, depth, seen)
     depth = depth or 0
     seen = seen or {}
@@ -177,7 +325,7 @@ function T.luaValue(v, depth, seen)
         end
         return T.luaQuote(v)
     end
-    if depth > MAX_ARGS_DEPTH then
+    if depth > Config.maxArgsDepth then
         return "nil --[[max depth]]"
     end
     if t == "Instance" then
@@ -292,7 +440,7 @@ function T.luaValue(v, depth, seen)
             else
                 if k > maxIndex then maxIndex = k end
             end
-            if total > MAX_TABLE_ITEMS then
+            if total > Config.maxTableItems then
                 arrayOk = false
                 break
             end
@@ -307,7 +455,7 @@ function T.luaValue(v, depth, seen)
         else
             for k, val in pairs(v) do
                 count = count + 1
-                if count > MAX_TABLE_ITEMS then
+                if count > Config.maxTableItems then
                     parts[#parts + 1] = "... --[[more]]"
                     break
                 end
@@ -322,9 +470,9 @@ function T.luaValue(v, depth, seen)
                 end
                 parts[#parts + 1] = keyCode .. " = " .. T.luaValue(val, depth + 1, seen)
             end
-            seen[v] = nil
-            return "{" .. table.concat(parts, ", ") .. "}"
         end
+        seen[v] = nil
+        return "{" .. table.concat(parts, ", ") .. "}"
     end
     return "nil --[[unsupported " .. tostring(t) .. "]]"
 end
@@ -345,7 +493,7 @@ function T.serializeArgsPacked(packed)
             complete = false
             s = "nil --[[oversize arg skipped]]"
         end
-        if total + #s > MAX_ARGS_STRING then
+        if total + #s > Config.maxArgsString then
             complete = false
             break
         end
@@ -358,8 +506,8 @@ end
 function T.sanitizeName(s)
     s = tostring(s or "script")
     s = string.gsub(s, "[^%w%._%-]", "_")
-    if #s > 120 then
-        s = string.sub(s, 1, 120)
+    if #s > 160 then
+        s = string.sub(s, 1, 160)
     end
     return s
 end

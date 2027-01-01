@@ -3,11 +3,22 @@
 
 local API = {
     Version = SCRIPT_VERSION,
+    Config = Config,
+    Scan = Scan,
+    Scripts = Scripts,
+    Remotes = Remotes,
+    Spy = Spy,
+    Dump = Dump,
+    Maker = Maker,
+    Cap = Cap,
+    Explorer = Explorer,
 }
 
 local function destroy()
     if not ALIVE then return end
     ALIVE = false
+    pcall(Scan.cancel)
+    pcall(function() Scripts.state.watchEnabled = false end)
     pcall(Spy.stop)
     for _, conn in ipairs(UI.connections) do
         pcall(function()
@@ -36,6 +47,12 @@ local function destroy()
 end
 
 API.Destroy = destroy
+API.Open = function(tab)
+    if tab and UI.pages and UI.pages[tab] then
+        UI.toggle(true)
+        UI.showPage(tab)
+    end
+end
 
 if type(getgenv) == "function" then
     pcall(function()

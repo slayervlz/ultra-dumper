@@ -1,8 +1,19 @@
-# Ultra Dumper
+# Ultra Dumper v2.0.0
 
-Single-file Roblox executor tool inspired by Dex-style explorers. It combines a lazy game explorer, a script dumper, a remote inventory / spy, an auto-farm script maker, and a full dump writer.
+Single-file Roblox executor tool inspired by Dex-style explorers. It combines a lazy game explorer, a deep script dumper, a remote inventory / spy, a configurable scan engine, an auto-farm script maker, and a multi-file dump writer.
 
 Original implementation. No code copied from `DataExplorer.lua` or Dex.
+
+## What's new in 2.0.0
+
+- **Scanner tab** with live snapshot stats, editable limits, `Run Full Scan`, `Stop`, script delta **Watch**, `Save Config` / `Reload` / `Defaults` / `Copy Config`.
+- **Shared scan engine** (`Scan`): fast `game:GetDescendants()` path with TTL snapshot cache, yielded DFS fallback with depth + visited caps, cancel support, and detached (unparented) instance collection via `getinstances` / `getnilinstances`.
+- **Persistent runtime config** at `UltraDumper/config.json`; every scan/dump/spy cap is clamped and adjustable from the Scanner tab or `getgenv().UltraDumper.Config.set(key, value)`.
+- **Deeper script pass**: `.Source` -> `getscriptbytecode` -> `decompile(script)` -> `decompile(bytecode)`, bytecode files, duplicate detection via sampled hash, `require()` dependency hints, RunContext / Enabled metadata, per-method counts, partial results on cancel.
+- **Richer dumps**: detailed `tree.txt` (attrs, tags, value/asset/text fields, detached section), `properties.txt` (TSV), `assets.txt` + `asset_ids.txt`, `remotes.txt` + `remotes.json`, `report.txt`, `bytecode/`.
+- **Spy upgrades**: captures `InvokeServer` / `Invoke` return values, per-remote call counts, total captured counter, inbound connection inventory via `getconnections`.
+- **Explorer**: prefix search (`name:`, `class:`, `path:`, `tag:`, `attr:key=value`, `det:`), searches detached instances, higher caps.
+- ~40 executor capabilities probed instead of 15.
 
 ## Load
 
@@ -37,25 +48,37 @@ Re-running the script tears down the previous instance first through `getgenv().
 ### Explorer
 
 - Lazy tree rooted at `game`, children sorted by name.
-- Expand / collapse nodes, capped at 400 visible rows.
-- Search by instance name or class name, capped at 300 results.
+- Expand / collapse nodes, capped at `Config.maxTreeRows` (default 1200 visible rows).
+- Search covers the whole game **plus detached instances**, capped at `Config.maxSearchRows` (default 1500 results).
+- Search prefixes: `name:<text>`, `class:<text>`, `path:<text>`, `tag:<text>`, `attr:<key>`, `attr:<key>=<value>`, `det:`. Plain text matches name, class, full path, and tags.
+- Clicking a detached result selects and inspects it directly (`Detached instance: ...` status).
 - Inspector shows common properties, class-specific properties, attributes, and tags.
 - Copy path (`game.Workspace.Part`), copy Lua path (`game.Workspace:FindFirstChild("Part")`), and teleport to a selected `BasePart`.
 
 ### Scripts
 
-- Scans every `LuaSourceContainer` (`Script`, `LocalScript`, `ModuleScript`).
-- Source extraction chain: `.Source`, then `decompile(script)`, then `decompile(getscriptbytecode(script))`.
-- Per-script preview, filter, copy source, save one script, or dump all scripts.
-- Saves `scripts/<NNN>_<path>.lua`, `scripts/scripts_index.txt`, and `scripts/all_scripts.txt`.
+- Scans every `LuaSourceContainer` (`Script`, `LocalScript`, `ModuleScript`), including detached ones from `getinstances` / `getnilinstances`.
+- Source extraction chain: `.Source`, `getscriptbytecode(script)`, `decompile(script)`, `decompile(bytecode)`. Preview header lists every method attempted, hash, bytecode size, context, enabled state, and `require()` hints.
+- Duplicate content is hashed (sampled djb2) and marked `duplicate of #N` in the index.
+- Per-script preview, filter, copy source, save one script, or dump all scripts. `Stop` cancels the running scan and keeps partial results.
+- Saves `scripts/<NNN>_<path>.lua`, `scripts/scripts_index.txt`, `scripts/all_scripts.txt`, and `bytecode/<NNN>_<path>.luac` when bytecode is available and `storeBytecode` is on.
+- The Scripts scan uses the shared snapshot; `Scan.cancel()` / the Stop buttons stop it cleanly.
 
 ### Remotes
 
-- Lists `RemoteEvent`, `RemoteFunction`, `UnreliableRemoteEvent`, `BindableEvent`, and `BindableFunction`.
-- Remote spy hooks `__namecall` through `hookmetamethod` and records `FireServer`, `InvokeServer`, `Fire`, and `Invoke` calls.
-- Captured arguments are serialized as Lua literals; click a captured call to copy a runnable snippet.
+- Lists `RemoteEvent`, `RemoteFunction`, `UnreliableRemoteEvent`, `BindableEvent`, and `BindableFunction` with class, detached flag, attrs, tags, inbound handler counts (`getconnections`), and last spied call.
+- Remote spy hooks `__namecall` through `hookmetamethod` and records `FireServer`, `InvokeServer`, `Fire`, and `Invoke` calls. `InvokeServer` / `Invoke` return values are captured alongside the call.
+- Captured arguments are serialized as Lua literals; click a captured call to copy a runnable snippet. Per-remote call counts and a total captured counter are tracked.
 - Manual fire / invoke panel accepts an argument list such as `"hello", 1, true`.
 - Spy log can be copied or saved as `spy_log.txt`.
+
+### Scanner
+
+- Live stats: snapshot summary (node count, traversal mode, detached count, caps/cancel flags), script scan counts, remote count, spy captured, watch state.
+- Limits are editable inline: `maxVisited`, `maxDepth`, `detachedLimit`, `snapshotTtl`, `maxScriptBytes`, `maxScriptCache`, `maxAllScriptsBytes`, `maxBytecodeBytes`, `maxTreeNodes`, `maxTreeText`, `maxPropertyRows`, `maxPropertyText`, `maxAssetRefs`, `maxSpyCalls`, `maxArgsString`, `maxTableItems`, `maxArgsDepth`, `maxPreview`, `maxTreeRows`, `maxSearchRows`, `watchInterval`.
+- Toggles: `fastScan` (GetDescendants fast path), `includeDetached`, `storeBytecode`.
+- Buttons: **Run Full Scan** (snapshot + scripts + remotes), **Stop** (`Scan.cancel`), **Watch** (periodic delta watcher for new/removed scripts, interval from `watchInterval`), **Save Config** (`UltraDumper/config.json`), **Reload**, **Defaults**, **Copy Config**.
+- Values clamp to safe bounds on submit; saved config auto-loads on next launch.
 
 ### Auto Maker
 
@@ -85,11 +108,13 @@ Without spy data, name heuristics still rank remotes, but most entries fire with
 
 ### Dump
 
-- **Full Dump** writes scripts, game tree, remotes, spy log, capabilities, and a dump log in one run.
-- **Dump Game Tree** writes `tree.txt` with attributes as JSON and tags.
-- **Dump Remotes** writes `remotes.txt` with the last spied call per remote.
-- **Dump Spy Log** writes `spy_log.txt`.
-- **Copy Capabilities** copies the executor capability readout.
+- **Full Dump** runs the full pipeline in one exclusive run: scripts (+ bytecode), detailed tree, properties, assets, remotes (txt + json), spy log, capabilities, report, and `dump_log.txt`.
+- **Dump Game Tree** writes `tree.txt` via the sorted yielded walker: structure, attributes as JSON, tags, value/asset/text fields, and a detached-instances section.
+- **Dump Properties** writes `properties.txt`: TSV `path<TAB>class<TAB>property<TAB>value` rows for schema properties plus `@attr:<key>` and `@tags` rows.
+- **Dump Assets** writes `assets.txt` (unique `rbxassetid://` ids, ref counts, up to 6 owners) and `asset_ids.txt` (sorted ids), scanning instance properties, attributes, and dumped script sources.
+- **Dump Remotes** writes `remotes.txt` and `remotes.json` with attrs, tags, inbound connection counts, detached flags, and last spied call/return.
+- **Dump Spy Log** writes `spy_log.txt`; **Report** writes `report.txt` (snapshot, top classes, script/remote/spy summaries, output checklist).
+- **Stop Dump** cancels the running dump at the next yield; **Copy Log** copies the full log; **Copy Capabilities** copies the executor capability readout.
 
 ### Settings
 
@@ -101,18 +126,28 @@ Without spy data, name heuristics still rank remotes, but most entries fire with
 When the executor exposes `writefile` (or `appendfile`):
 
 ```text
-UltraDumper/<placeId>/
-  autofarm_generated.lua
-  capabilities.txt
-  dump_log.txt
-  remotes.txt
-  spy_log.txt
-  tree.txt
-  scripts/
-    001_Workspace_Model_Script.lua
-    ...
-    scripts_index.txt
-    all_scripts.txt
+UltraDumper/
+  config.json                 (saved Scanner config)
+  <placeId>/
+    autofarm_generated.lua
+    capabilities.txt
+    dump_log.txt
+    report.txt
+    tree.txt
+    properties.txt
+    assets.txt
+    asset_ids.txt
+    remotes.txt
+    remotes.json
+    spy_log.txt
+    bytecode/
+      001_Workspace_Model_Script.luac
+      ...
+    scripts/
+      001_Workspace_Model_Script.lua
+      ...
+      scripts_index.txt
+      all_scripts.txt
 ```
 
 If the executor has no `writefile`, the explorer, previews, clipboard copy, and capability readout still work. File dump buttons show a warning instead of writing.
@@ -124,7 +159,12 @@ If the executor has no `writefile`, the explorer, previews, clipboard copy, and 
 | `writefile` / `appendfile` | Dumping scripts, tree, remotes, logs | Clipboard + in-UI preview |
 | `makefolder` / `isfolder` | Creating the output tree | Writes into the folder path as-is |
 | `decompile` | Extracting protected script source | `.Source` only |
-| `getscriptbytecode` | Second decompile path | Skipped |
+| `getscriptbytecode` | Bytecode capture + second decompile path | Skipped (index notes `no getscriptbytecode`) |
+| `getinstances` / `getnilinstances` | Detached (unparented) instance scan | In-game nodes only |
+| `getconnections` | Inbound remote handler counts in Remotes inventory | `inbound` omitted |
+| `getscripthash` / `getloadedmodules` / `getrunningscripts` | Probed in capability readout | Listed as NO |
+| `hookfunction` / `getupvalues` / `getconstants` / `getprotos` / `getgc` | Probed in capability readout | Listed as NO |
+| `isfile` / `listfiles` | Output/report existence checks | `readfile` probe fallback |
 | `setclipboard` | Copy buttons, source fallback | Copy buttons report unavailable |
 | `hookmetamethod` + `getnamecallmethod` | Remote spy | Spy reports unavailable |
 | `getrawmetatable` + `setreadonly` | Raw `__namecall` fallback lookup | Hook relies on `hookmetamethod` return |
@@ -134,20 +174,45 @@ If the executor has no `writefile`, the explorer, previews, clipboard copy, and 
 | `loadstring` | Parsing manual fire arguments and generated `argsSource` | Manual args disabled |
 | `protectgui` | Optional GUI protection | Skipped |
 
-## Limits
+## Limits (all live in `Config`, editable in Scanner, clamped by `Config.BOUNDS`)
 
-- Tree rows: 400 visible; search: 300 results; tree dump: 50,000 nodes / 8 MiB.
-- Script scan: 250,000 visited instances; per-script cache: 1 MiB; total cache: 16 MiB; `all_scripts.txt`: 16 MiB.
-- Spy: 400 calls kept in memory; argument strings capped at 2,000 chars; nesting depth 6; 24 table items.
-- Auto Maker: 80 scored candidates; auto-select up to 12 with score 3+; manual selection cap 25 remotes.
-- Output previews: 60,000 chars in the GUI. Files keep their full content up to the caps above.
+| Key | Default | Range |
+|---|---|---|
+| `maxVisited` | 800,000 | 1,000 – 5,000,000 |
+| `maxDepth` | 128 | 4 – 1,024 |
+| `detachedLimit` | 5,000 | 0 – 100,000 |
+| `snapshotTtl` | 4 s | 0 – 120 |
+| `maxScriptBytes` | 4 MiB | 4 KiB – 32 MiB |
+| `maxScriptCache` | 64 MiB | 1 MiB – 512 MiB |
+| `maxAllScriptsBytes` | 64 MiB | 1 MiB – 512 MiB |
+| `maxBytecodeBytes` | 2 MiB | 4 KiB – 32 MiB |
+| `maxTreeNodes` | 500,000 | 1,000 – 5,000,000 |
+| `maxTreeText` | 64 MiB | 1 MiB – 512 MiB |
+| `maxPropertyRows` | 250,000 | 1,000 – 5,000,000 |
+| `maxPropertyText` | 64 MiB | 1 MiB – 512 MiB |
+| `maxAssetRefs` | 250,000 | 1,000 – 5,000,000 |
+| `maxSpyCalls` | 2,000 | 100 – 20,000 |
+| `maxArgsString` | 8,000 | 200 – 100,000 |
+| `maxTableItems` | 64 | 4 – 512 |
+| `maxArgsDepth` | 10 | 1 – 24 |
+| `maxPreview` | 250,000 | 5,000 – 2,000,000 |
+| `maxTreeRows` | 1,200 | 100 – 5,000 |
+| `maxSearchRows` | 1,500 | 50 – 10,000 |
+| `watchInterval` | 8 s | 1 – 300 |
+
+Booleans: `fastScan` (default on), `includeDetached` (on), `storeBytecode` (on).
+Auto Maker limits stay fixed: 80 scored candidates; auto-select up to 12 with score 3+; manual selection cap 25 remotes.
+Output previews truncate at `maxPreview`; files keep content up to the caps above.
 
 ## Notes
 
 - Protected scripts may not decompile depending on the executor; failed entries are listed with the reason in `scripts_index.txt`.
 - Remotes fired before the spy hook is installed are not captured.
 - The auto-farm generator produces a starter wired to discovered remotes. Arguments come from the last spied call per remote; if you never triggered the action while Spy was ON, the entry has no args and likely no-ops on the server. Game-specific cooldowns and quest progression still apply.
-- Syntax checks: `ultra_dumper.lua` and the generated auto-farm template both parse with Lua 5.3 / Luau-compatible syntax. Runtime behavior depends on the executor and game; no Roblox client was available in the build environment.
+- Detached instances come from executor functions (`getinstances` / `getnilinstances`); without them the detached section is simply empty.
+- `getscriptbytecode` output is written raw as `.luac`; it is executor-defined bytecode, not Garry's Mod Lua bytecode.
+- Syntax checks: `ultra_dumper.lua` and the generated auto-farm template both parse with Lua 5.3 / Luau-compatible syntax. Core scan/extract/dump paths are exercised with a fengari mock harness (stubbed Roblox globals + in-memory FS); runtime behavior depends on the executor and game, no Roblox client was available in the build environment.
+- Programmatic API: `getgenv().UltraDumper` exposes `Version`, `Config`, `Scan`, `Scripts`, `Remotes`, `Spy`, `Dump`, `Maker`, `Cap`, `Destroy`, and `Open(tab)`.
 
 ## Extras
 
@@ -182,6 +247,17 @@ Verified with Lua 5.3 syntax parse and a fengari mock harness (26 tests: random 
 ```text
 ultra_dumper.lua        assembled single-file release
 parts/                  source parts used to build the release
+  01_core.lua           version, constants, Config, helpers, Lua serializer
+  02_fs_caps.lua        capability probes, filesystem helpers, config load/save, dump log
+  03_scan_core.lua      Scan engine: snapshot, cache, DFS fallback, detached, walk
+  03_scripts.lua        script scan/extract/watch, index + bytecode dump
+  04_spy_dump.lua       remote spy, remotes inventory, tree/properties/assets/report/full dump
+  05_maker.lua          auto-farm maker
+  06_ui_core.lua        UI toolkit, sidebar, pages, toasts, drag
+  07_explorer.lua       Explorer tab + search
+  08_scripts_remotes_ui.lua  Scripts + Remotes tabs
+  09_maker_dump_settings_ui.lua  Auto Maker + Scanner + Dump + Settings tabs
+  10_init.lua           init, API exposure, destroy
 extras/                 standalone companion scripts (water_mini_autofarm.lua)
 README.md
 ```

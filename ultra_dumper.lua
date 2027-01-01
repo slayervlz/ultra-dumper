@@ -1,17 +1,18 @@
 --[[
-    Ultra Dumper v1.1.0
-    Dex-style game explorer + script dumper + remote spy + auto-farm script maker.
+    Ultra Dumper v2.0.0
+    Dex-style game explorer + deep script dumper + remote spy + auto-farm script maker.
 
     Tabs:
-      Explorer   - lazy instance tree, search, inspector, attributes, tags, copy path/Lua path, teleport
-      Scripts    - scan every LuaSourceContainer, dump per-script files + scripts_index.txt + all_scripts.txt
+      Explorer   - lazy instance tree, search (name/class/attr), inspector, attributes, tags, copy path/Lua path, teleport
+      Scripts    - scan every LuaSourceContainer, dump per-script files + bytecode + scripts_index.txt + all_scripts.txt
       Remotes    - remote inventory + remote spy (namecall hook), click a call to copy a runnable snippet
+      Scanner    - scan engine config, full scan, delta watcher, limits, live stats
       Auto Maker - keyword-scored remote picks, one click emits a standalone auto-farm starter script
-      Dump       - full dump, tree dump (attributes JSON + tags), remotes, spy log, capabilities
+      Dump       - full dump, tree, properties, assets, remotes (txt + json), spy log, report, capabilities
       Settings   - executor capability readout, output path, unload
 
     Syntax: plain Lua 5.3 / Luau compatible source. No external dependencies, single file.
-    Output: UltraDumper/<placeId>/... (when the executor exposes writefile)
+    Output: UltraDumper/<placeId>/... and UltraDumper/config.json (when writefile exists)
 ]]
 
 local Players = game:GetService("Players")
@@ -19,22 +20,118 @@ local UserInputService = game:GetService("UserInputService")
 local TweenService = game:GetService("TweenService")
 local HttpService = game:GetService("HttpService")
 
-local SCRIPT_VERSION = "1.1.0"
+local SCRIPT_VERSION = "2.0.0"
 local TOGGLE_KEY = Enum.KeyCode.RightShift
 local OUTPUT_ROOT = "UltraDumper"
-local MAX_TREE_ROWS = 400
-local MAX_SEARCH_ROWS = 300
-local MAX_SPY_CALLS = 400
-local MAX_PREVIEW = 60000
-local MAX_SCRIPT_CACHE = 16 * 1024 * 1024
-local MAX_SCRIPT_BYTES = 1024 * 1024
-local MAX_ALL_SCRIPTS_BYTES = 16 * 1024 * 1024
-local MAX_TREE_NODES = 50000
-local MAX_TREE_TEXT = 8 * 1024 * 1024
-local MAX_SCAN_VISITED = 250000
-local MAX_ARGS_DEPTH = 6
-local MAX_ARGS_STRING = 2000
-local MAX_TABLE_ITEMS = 24
+
+-- Runtime tunables. Persistent copy lives in UltraDumper/config.json.
+-- Every cap here is enforced on both the scan side and the dump side.
+local Config = {
+    fastScan = true,
+    includeDetached = true,
+    storeBytecode = true,
+    maxVisited = 800000,
+    maxDepth = 128,
+    detachedLimit = 5000,
+    snapshotTtl = 4,
+    maxScriptBytes = 4 * 1024 * 1024,
+    maxScriptCache = 64 * 1024 * 1024,
+    maxAllScriptsBytes = 64 * 1024 * 1024,
+    maxBytecodeBytes = 2 * 1024 * 1024,
+    maxTreeNodes = 500000,
+    maxTreeText = 64 * 1024 * 1024,
+    maxPropertyRows = 250000,
+    maxPropertyText = 64 * 1024 * 1024,
+    maxAssetRefs = 250000,
+    maxSpyCalls = 2000,
+    maxArgsString = 8000,
+    maxTableItems = 64,
+    maxArgsDepth = 10,
+    maxPreview = 250000,
+    maxTreeRows = 1200,
+    maxSearchRows = 1500,
+    watchInterval = 8,
+}
+
+Config.BOUNDS = {
+    fastScan = { "bool" },
+    includeDetached = { "bool" },
+    storeBytecode = { "bool" },
+    maxVisited = { 1000, 5000000, true },
+    maxDepth = { 4, 1024, true },
+    detachedLimit = { 0, 100000, true },
+    snapshotTtl = { 0, 120, false },
+    maxScriptBytes = { 4096, 32 * 1024 * 1024, true },
+    maxScriptCache = { 1024 * 1024, 512 * 1024 * 1024, true },
+    maxAllScriptsBytes = { 1024 * 1024, 512 * 1024 * 1024, true },
+    maxBytecodeBytes = { 4096, 32 * 1024 * 1024, true },
+    maxTreeNodes = { 1000, 5000000, true },
+    maxTreeText = { 1024 * 1024, 512 * 1024 * 1024, true },
+    maxPropertyRows = { 1000, 5000000, true },
+    maxPropertyText = { 1024 * 1024, 512 * 1024 * 1024, true },
+    maxAssetRefs = { 1000, 5000000, true },
+    maxSpyCalls = { 100, 20000, true },
+    maxArgsString = { 200, 100000, true },
+    maxTableItems = { 4, 512, true },
+    maxArgsDepth = { 1, 24, true },
+    maxPreview = { 5000, 2000000, true },
+    maxTreeRows = { 100, 5000, true },
+    maxSearchRows = { 50, 10000, true },
+    watchInterval = { 1, 300, false },
+}
+
+function Config.set(key, value)
+    local spec = Config.BOUNDS[key]
+    if not spec then return false end
+    if spec[1] == "bool" then
+        if type(value) == "string" then
+            local v = string.lower(value)
+            value = (v == "1" or v == "true" or v == "on" or v == "yes")
+        else
+            value = value == true or value == 1
+        end
+        Config[key] = value
+        return true
+    end
+    local n = tonumber(value)
+    if not n or n ~= n then return false end
+    if spec[3] then n = math.floor(n) end
+    if n < spec[1] then n = spec[1] end
+    if n > spec[2] then n = spec[2] end
+    Config[key] = n
+    return true
+end
+
+function Config.apply(tbl)
+    if type(tbl) ~= "table" then return 0 end
+    local applied = 0
+    for k, v in pairs(tbl) do
+        if Config.BOUNDS[k] and Config.set(k, v) then
+            applied = applied + 1
+        end
+    end
+    return applied
+end
+
+function Config.text()
+    return table.concat({
+        "Ultra Dumper v" .. SCRIPT_VERSION .. " config",
+        "fastScan=" .. tostring(Config.fastScan) .. "  includeDetached=" .. tostring(Config.includeDetached)
+            .. "  storeBytecode=" .. tostring(Config.storeBytecode),
+        "maxVisited=" .. Config.maxVisited .. "  maxDepth=" .. Config.maxDepth
+            .. "  detachedLimit=" .. Config.detachedLimit .. "  snapshotTtl=" .. Config.snapshotTtl .. "s",
+        "script cap=" .. Config.maxScriptBytes .. "  cache=" .. Config.maxScriptCache
+            .. "  all_scripts=" .. Config.maxAllScriptsBytes .. "  bytecode=" .. Config.maxBytecodeBytes,
+        "tree nodes=" .. Config.maxTreeNodes .. "  tree text=" .. Config.maxTreeText,
+        "property rows=" .. Config.maxPropertyRows .. "  property text=" .. Config.maxPropertyText
+            .. "  asset refs=" .. Config.maxAssetRefs,
+        "spy calls=" .. Config.maxSpyCalls .. "  args=" .. Config.maxArgsString
+            .. "  table items=" .. Config.maxTableItems .. "  args depth=" .. Config.maxArgsDepth,
+        "preview=" .. Config.maxPreview .. "  tree rows=" .. Config.maxTreeRows .. "  search rows=" .. Config.maxSearchRows
+            .. "  watch=" .. Config.watchInterval .. "s",
+    }, "\n")
+end
+
 local MAX_SELECTED_REMOTES = 25
 local MAX_AUTO_SELECTED_REMOTES = 12
 local AUTO_SELECT_MIN_SCORE = 3
@@ -43,6 +140,7 @@ local MAX_MAKER_ROWS = 80
 local T = {}
 local FS = {}
 local Cap = {}
+local Scan = {}
 local Scripts = {}
 local Dump = {}
 local Remotes = {}
@@ -126,6 +224,13 @@ function T.safeName(inst)
     return "?"
 end
 
+function T.hasTagged(inst, className)
+    local ok, res = pcall(function()
+        return inst:IsA(className)
+    end)
+    return ok and res == true
+end
+
 function T.pathSegments(inst)
     if not inst or inst == game then return {} end
     local chain = {}
@@ -164,6 +269,49 @@ function T.packArgs(...)
     return { n = select("#", ...), ... }
 end
 
+-- Sampled FNV-style hash: fast on multi-megabyte sources, good enough to spot
+-- identical script copies without walking every byte.
+function T.hashString(s)
+    s = tostring(s or "")
+    local len = #s
+    local h = 5381
+    local function mix(byte)
+        h = (h * 33 + byte) % 4294967296
+    end
+    local head = math.min(len, 4096)
+    for i = 1, head do mix(string.byte(s, i)) end
+    if len > head then
+        local mid = math.floor(len / 2) - 2048
+        if mid < 1 then mid = 1 end
+        local midEnd = math.min(mid + 4095, len)
+        for i = mid, midEnd do mix(string.byte(s, i)) end
+        for i = math.max(1, len - 4095), len do mix(string.byte(s, i)) end
+    end
+    mix(len % 251)
+    -- Manual hex: %x errors when h lands on a float subtype (Lua 5.3 semantics).
+    local digits = "0123456789abcdef"
+    local out = {}
+    local n = h % 4294967296
+    for i = 8, 1, -1 do
+        local d = n % 16
+        out[i] = string.sub(digits, d + 1, d + 1)
+        n = (n - d) / 16
+    end
+    return table.concat(out)
+end
+
+function T.escapeField(s, maxLen)
+    s = tostring(s or "")
+    s = string.gsub(s, "\\", "\\\\")
+    s = string.gsub(s, "\t", "\\t")
+    s = string.gsub(s, "\n", "\\n")
+    s = string.gsub(s, "\r", "\\r")
+    if maxLen and #s > maxLen then
+        s = string.sub(s, 1, maxLen) .. "..."
+    end
+    return s
+end
+
 function T.luaValue(v, depth, seen)
     depth = depth or 0
     seen = seen or {}
@@ -177,7 +325,7 @@ function T.luaValue(v, depth, seen)
         end
         return T.luaQuote(v)
     end
-    if depth > MAX_ARGS_DEPTH then
+    if depth > Config.maxArgsDepth then
         return "nil --[[max depth]]"
     end
     if t == "Instance" then
@@ -292,7 +440,7 @@ function T.luaValue(v, depth, seen)
             else
                 if k > maxIndex then maxIndex = k end
             end
-            if total > MAX_TABLE_ITEMS then
+            if total > Config.maxTableItems then
                 arrayOk = false
                 break
             end
@@ -307,7 +455,7 @@ function T.luaValue(v, depth, seen)
         else
             for k, val in pairs(v) do
                 count = count + 1
-                if count > MAX_TABLE_ITEMS then
+                if count > Config.maxTableItems then
                     parts[#parts + 1] = "... --[[more]]"
                     break
                 end
@@ -322,9 +470,9 @@ function T.luaValue(v, depth, seen)
                 end
                 parts[#parts + 1] = keyCode .. " = " .. T.luaValue(val, depth + 1, seen)
             end
-            seen[v] = nil
-            return "{" .. table.concat(parts, ", ") .. "}"
         end
+        seen[v] = nil
+        return "{" .. table.concat(parts, ", ") .. "}"
     end
     return "nil --[[unsupported " .. tostring(t) .. "]]"
 end
@@ -345,7 +493,7 @@ function T.serializeArgsPacked(packed)
             complete = false
             s = "nil --[[oversize arg skipped]]"
         end
-        if total + #s > MAX_ARGS_STRING then
+        if total + #s > Config.maxArgsString then
             complete = false
             break
         end
@@ -358,8 +506,8 @@ end
 function T.sanitizeName(s)
     s = tostring(s or "script")
     s = string.gsub(s, "[^%w%._%-]", "_")
-    if #s > 120 then
-        s = string.sub(s, 1, 120)
+    if #s > 160 then
+        s = string.sub(s, 1, 160)
     end
     return s
 end
@@ -421,18 +569,40 @@ Cap.flags = {
     { key = "delfile", test = function() return type(delfile) == "function" end, label = "delfile" },
     { key = "makefolder", test = function() return type(makefolder) == "function" end, label = "makefolder" },
     { key = "isfolder", test = function() return type(isfolder) == "function" end, label = "isfolder" },
+    { key = "isfile", test = function() return type(isfile) == "function" end, label = "isfile" },
+    { key = "listfiles", test = function() return type(listfiles) == "function" end, label = "listfiles" },
     { key = "decompile", test = function() return type(decompile) == "function" end, label = "decompile" },
     { key = "getscriptbytecode", test = function() return type(getscriptbytecode) == "function" end, label = "getscriptbytecode" },
+    { key = "getscripthash", test = function() return type(getscripthash) == "function" end, label = "getscripthash" },
+    { key = "getloadedmodules", test = function() return type(getloadedmodules) == "function" end, label = "getloadedmodules" },
+    { key = "getrunningscripts", test = function() return type(getrunningscripts) == "function" end, label = "getrunningscripts" },
+    { key = "getinstances", test = function() return type(getinstances) == "function" end, label = "getinstances" },
+    { key = "getnilinstances", test = function() return type(getnilinstances) == "function" end, label = "getnilinstances" },
+    { key = "getconnections", test = function() return type(getconnections) == "function" end, label = "getconnections" },
+    { key = "firesignal", test = function() return type(firesignal) == "function" end, label = "firesignal" },
+    { key = "fireclickdetector", test = function() return type(fireclickdetector) == "function" end, label = "fireclickdetector" },
+    { key = "firetouchinterest", test = function() return type(firetouchinterest) == "function" end, label = "firetouchinterest" },
     { key = "setclipboard", test = function() return type(setclipboard) == "function" end, label = "setclipboard" },
     { key = "hookmetamethod", test = function() return type(hookmetamethod) == "function" end, label = "hookmetamethod" },
+    { key = "hookfunction", test = function() return type(hookfunction) == "function" end, label = "hookfunction" },
     { key = "getrawmetatable", test = function() return type(getrawmetatable) == "function" end, label = "getrawmetatable" },
     { key = "setreadonly", test = function() return type(setreadonly) == "function" end, label = "setreadonly" },
     { key = "getnamecallmethod", test = function() return type(getnamecallmethod) == "function" end, label = "getnamecallmethod" },
     { key = "checkcaller", test = function() return type(checkcaller) == "function" end, label = "checkcaller" },
     { key = "newcclosure", test = function() return type(newcclosure) == "function" end, label = "newcclosure" },
     { key = "gethui", test = function() return type(gethui) == "function" end, label = "gethui" },
+    { key = "protectgui", test = function() return type(protectgui) == "function" end, label = "protectgui" },
     { key = "getgenv", test = function() return type(getgenv) == "function" end, label = "getgenv" },
+    { key = "getrenv", test = function() return type(getrenv) == "function" end, label = "getrenv" },
+    { key = "setthreadidentity", test = function() return type(setthreadidentity) == "function" or type(syn) == "table" and type(syn.set_thread_identity) == "function" end, label = "setthreadidentity" },
     { key = "loadstring", test = function() return type(loadstring) == "function" end, label = "loadstring" },
+    { key = "getgc", test = function() return type(getgc) == "function" end, label = "getgc" },
+    { key = "getupvalues", test = function() return type(getupvalues) == "function" or type(debug) == "table" and type(debug.getupvalues) == "function" end, label = "getupvalues" },
+    { key = "getconstants", test = function() return type(getconstants) == "function" or type(debug) == "table" and type(debug.getconstants) == "function" end, label = "getconstants" },
+    { key = "getprotos", test = function() return type(getprotos) == "function" end, label = "getprotos" },
+    { key = "queue_on_teleport", test = function() return type(queue_on_teleport) == "function" or type(queueonteleport) == "function" end, label = "queue_on_teleport" },
+    { key = "setfpscap", test = function() return type(setfpscap) == "function" end, label = "setfpscap" },
+    { key = "getcustomasset", test = function() return type(getcustomasset) == "function" end, label = "getcustomasset" },
     { key = "request", test = function()
         if type(request) == "function" then return true end
         if type(http_request) == "function" then return true end
@@ -456,19 +626,34 @@ function Cap.has(key)
     return Cap.map and Cap.map[key] == true
 end
 
+function Cap.count()
+    local n = 0
+    for _, f in ipairs(Cap.flags) do
+        if Cap.has(f.key) then n = n + 1 end
+    end
+    return n, #Cap.flags
+end
+
 function Cap.text()
     local lines = {}
+    local n, total = Cap.count()
     lines[#lines + 1] = "Ultra Dumper v" .. SCRIPT_VERSION .. " capability readout"
     lines[#lines + 1] = "executor: " .. T.executorName()
     lines[#lines + 1] = "placeId: " .. T.placeId()
     lines[#lines + 1] = "generated: " .. T.timestamp()
+    lines[#lines + 1] = string.format("available: %d / %d", n, total)
     lines[#lines + 1] = ""
     for _, f in ipairs(Cap.flags) do
         lines[#lines + 1] = string.format("%-20s %s", f.label, Cap.has(f.key) and "yes" or "NO")
     end
     lines[#lines + 1] = ""
-    lines[#lines + 1] = "script dump: " .. ((Cap.has("writefile") or Cap.has("appendfile")) and "can write files" or "no writefile/appendfile - dump preview only")
+    lines[#lines + 1] = "script dump: "
+        .. ((Cap.has("writefile") or Cap.has("appendfile")) and "can write files" or "no writefile/appendfile - dump preview only")
     lines[#lines + 1] = "source extraction chain: .Source -> decompile(script) -> decompile(getscriptbytecode(script))"
+    lines[#lines + 1] = "bytecode capture: " .. (Cap.has("getscriptbytecode") and "available" or "unavailable")
+    lines[#lines + 1] = "detached instance scan: "
+        .. ((Cap.has("getinstances") or Cap.has("getnilinstances")) and "available" or "not supported by executor")
+    lines[#lines + 1] = "inbound connection inventory: " .. (Cap.has("getconnections") and "available" or "getconnections missing")
     lines[#lines + 1] = "remote spy: " .. ((Cap.has("hookmetamethod") and Cap.has("getnamecallmethod")) and "available" or "unavailable on this executor")
     return table.concat(lines, "\n")
 end
@@ -479,6 +664,10 @@ end
 
 function FS.scriptsFolder()
     return FS.placeFolder() .. "/scripts"
+end
+
+function FS.bytecodeFolder()
+    return FS.placeFolder() .. "/bytecode"
 end
 
 function FS.ensureFolder(path)
@@ -505,6 +694,25 @@ function FS.ensureFolder(path)
     end
     local okFinal, finalIs = pcall(isfolder, path)
     return okFinal and finalIs == true
+end
+
+function FS.fileExists(path)
+    if Cap.has("isfile") then
+        local ok, res = pcall(isfile, path)
+        if ok and res == true then return true end
+    end
+    if Cap.has("readfile") then
+        local ok = pcall(readfile, path)
+        return ok == true
+    end
+    return false
+end
+
+function FS.listDir(path)
+    if not Cap.has("listfiles") then return nil end
+    local ok, res = pcall(listfiles, path)
+    if ok and type(res) == "table" then return res end
+    return nil
 end
 
 function FS.writeFile(path, content)
@@ -536,6 +744,35 @@ function FS.writeInPlace(folder, name, content)
     return FS.writeFile(folder .. "/" .. name, content)
 end
 
+function Config.path()
+    return OUTPUT_ROOT .. "/config.json"
+end
+
+function Config.load()
+    if not Cap.has("readfile") then return 0 end
+    local okRead, raw = pcall(readfile, Config.path())
+    if not okRead or type(raw) ~= "string" or raw == "" then return 0 end
+    local okDec, tbl = pcall(function()
+        return HttpService:JSONDecode(raw)
+    end)
+    if not okDec or type(tbl) ~= "table" then return 0 end
+    return Config.apply(tbl)
+end
+
+function Config.save()
+    local payload = {}
+    for k in pairs(Config.BOUNDS) do
+        payload[k] = Config[k]
+    end
+    local okEnc, json = pcall(function()
+        return HttpService:JSONEncode(payload)
+    end)
+    if not okEnc or type(json) ~= "string" then return false, "json encode failed" end
+    if not FS.canWrite() then return false, "executor has no writefile" end
+    FS.ensureFolder(OUTPUT_ROOT)
+    return FS.writeFile(Config.path(), json)
+end
+
 -- ---------------------------------------------------------------- dump log
 
 Dump.busy = false
@@ -545,11 +782,11 @@ Dump.fileLog = {}
 function Dump.logLine(msg)
     local line = "[" .. T.clock() .. "] " .. tostring(msg)
     Dump.log[#Dump.log + 1] = line
-    while #Dump.log > 250 do
+    while #Dump.log > 400 do
         table.remove(Dump.log, 1)
     end
     Dump.fileLog[#Dump.fileLog + 1] = line
-    while #Dump.fileLog > 5000 do
+    while #Dump.fileLog > 12000 do
         table.remove(Dump.fileLog, 1)
     end
     if UI.pushLog then
@@ -574,6 +811,291 @@ function Dump.runExclusive(label, fn)
     return true
 end
 
+Config.load()
+
+
+-- ---------------------------------------------------------------- scan engine
+-- One bounded traversal shared by Scripts / Remotes / Dump / Explorer.
+-- Fast path asks the client for game:GetDescendants() once and caches the
+-- list for Config.snapshotTtl seconds; fallback path is a yielded DFS with
+-- depth and visited caps. Detached (unparented) instances come from
+-- getinstances/getnilinstances when the executor exposes them.
+
+Scan.state = {
+    snapshot = nil,
+    generation = 0,
+    cancelled = false,
+    lastStats = nil,
+    running = false,
+    phase = "idle",
+}
+
+function Scan.invalidate()
+    Scan.state.snapshot = nil
+    Scan.state.generation = Scan.state.generation + 1
+end
+
+function Scan.cancel()
+    Scan.state.cancelled = true
+end
+
+function Scan.resetCancel()
+    Scan.state.cancelled = false
+end
+
+function Scan.isCancelled()
+    return Scan.state.cancelled or not ALIVE
+end
+
+function Scan.underGame(inst)
+    local node = inst
+    local guard = 0
+    while node and guard < 5000 do
+        if node == game then return true end
+        local ok, parent = pcall(function()
+            return node.Parent
+        end)
+        if not ok or parent == nil then return false end
+        node = parent
+        guard = guard + 1
+    end
+    return false
+end
+
+function Scan.detached(limit)
+    limit = limit or Config.detachedLimit
+    local out = {}
+    if limit <= 0 then return out end
+    local seen = {}
+    local function collect(fn)
+        if type(fn) ~= "function" then return end
+        local ok, list = pcall(fn)
+        if not ok or type(list) ~= "table" then return end
+        for i = 1, #list do
+            if #out >= limit then return end
+            local inst = list[i]
+            if inst and inst ~= game and not seen[inst] and not Scan.underGame(inst) then
+                seen[inst] = true
+                out[#out + 1] = inst
+            end
+        end
+    end
+    collect(getinstances)
+    collect(getnilinstances)
+    return out
+end
+
+-- opts: force, cache, fast, includeDetached, onProgress
+function Scan.snapshot(opts)
+    opts = opts or {}
+    local includeDetached = opts.includeDetached
+    if includeDetached == nil then includeDetached = Config.includeDetached end
+    local fast = opts.fast
+    if fast == nil then fast = Config.fastScan end
+    local now = os.clock()
+    local cache = Scan.state.snapshot
+    local ttl = Config.snapshotTtl
+    if cache and not opts.force and ttl > 0 and (now - cache.at) < ttl
+        and cache.includeDetached == includeDetached and cache.fast == fast then
+        return cache, true
+    end
+
+    local t0 = os.clock()
+    local nodes = {}
+    local visited = 0
+    local capped = false
+    local cancelled = false
+    local usedFast = false
+    local maxVisited = Config.maxVisited
+
+    if fast then
+        local okD, desc = pcall(function()
+            return game:GetDescendants()
+        end)
+        if okD and type(desc) == "table" then
+            usedFast = true
+            local n = #desc
+            if n > maxVisited then
+                capped = true
+                n = maxVisited
+            end
+            for i = 1, n do
+                nodes[i] = desc[i]
+                visited = i
+                if i % 100000 == 0 then
+                    if opts.onProgress then pcall(opts.onProgress, i, #desc) end
+                    if Scan.isCancelled() then
+                        cancelled = true
+                        break
+                    end
+                    task.wait()
+                end
+            end
+        end
+    end
+
+    if not usedFast then
+        local stI = { game }
+        local stD = { 0 }
+        local maxDepth = Config.maxDepth
+        local yieldEvery = 300
+        while #stI > 0 do
+            if Scan.isCancelled() then
+                cancelled = true
+                break
+            end
+            if visited >= maxVisited then
+                capped = true
+                break
+            end
+            local node = table.remove(stI)
+            local depth = table.remove(stD) or 0
+            visited = visited + 1
+            if node ~= game then
+                nodes[#nodes + 1] = node
+            end
+            if depth < maxDepth then
+                local okKids, kids = pcall(function()
+                    return node:GetChildren()
+                end)
+                if okKids and type(kids) == "table" then
+                    for i = #kids, 1, -1 do
+                        stI[#stI + 1] = kids[i]
+                        stD[#stD + 1] = depth + 1
+                    end
+                end
+            end
+            if visited % yieldEvery == 0 then
+                if opts.onProgress then pcall(opts.onProgress, visited, maxVisited) end
+                task.wait()
+            end
+        end
+    end
+
+    local detached = {}
+    if includeDetached and not cancelled then
+        detached = Scan.detached(Config.detachedLimit)
+        for i = 1, #detached do
+            nodes[#nodes + 1] = detached[i]
+        end
+    end
+
+    local snap = {
+        nodes = nodes,
+        visited = visited,
+        count = #nodes,
+        capped = capped,
+        cancelled = cancelled,
+        detached = detached,
+        detachedSet = {},
+        includeDetached = includeDetached,
+        fast = fast,
+        usedFast = usedFast,
+        elapsed = os.clock() - t0,
+        at = os.clock(),
+        generation = Scan.state.generation,
+    }
+    for i = 1, #detached do
+        snap.detachedSet[detached[i]] = true
+    end
+    Scan.state.lastStats = snap
+    if not cancelled and opts.cache ~= false then
+        Scan.state.snapshot = snap
+    end
+    return snap, false
+end
+
+-- Yielded DFS in tree order with sorted children. onNode(inst, depth) may
+-- return false to stop early. Used by tree / properties / report writers.
+function Scan.walk(opts)
+    opts = opts or {}
+    local onNode = opts.onNode
+    local maxNodes = opts.maxNodes or Config.maxTreeNodes
+    local yieldEvery = opts.yieldEvery or 350
+    local sortKids = opts.sort ~= false
+    local includeDetached = opts.includeDetached
+    if includeDetached == nil then includeDetached = Config.includeDetached end
+    local t0 = os.clock()
+    local stats = { processed = 0, capped = false, cancelled = false, elapsed = 0, detached = 0 }
+    local stI = {}
+    local stD = {}
+    local stT = {}
+    local function pushChildren(node, depth, det)
+        local okKids, kids = pcall(function()
+            return node:GetChildren()
+        end)
+        if not okKids or type(kids) ~= "table" then return end
+        if sortKids then
+            pcall(table.sort, kids, function(a, b)
+                local an = T.safeName(a)
+                local bn = T.safeName(b)
+                if an == bn then
+                    return T.className(a) < T.className(b)
+                end
+                return an < bn
+            end)
+        end
+        for i = #kids, 1, -1 do
+            stI[#stI + 1] = kids[i]
+            stD[#stD + 1] = depth + 1
+            stT[#stT + 1] = det
+        end
+    end
+    if includeDetached then
+        -- detached roots go at the bottom of the stack so game nodes come first
+        local snap, _ = Scan.snapshot({ force = false, includeDetached = true })
+        local detached = (snap and snap.detached) or {}
+        for i = #detached, 1, -1 do
+            stI[#stI + 1] = detached[i]
+            stD[#stD + 1] = 1
+            stT[#stT + 1] = true
+        end
+    end
+    pushChildren(game, 0, false)
+    while #stI > 0 do
+        if Scan.isCancelled() then
+            stats.cancelled = true
+            break
+        end
+        if stats.processed >= maxNodes then
+            stats.capped = true
+            break
+        end
+        local node = table.remove(stI)
+        local depth = table.remove(stD) or 1
+        local det = table.remove(stT) == true
+        stats.processed = stats.processed + 1
+        if det then stats.detached = stats.detached + 1 end
+        if node == game then
+            if onNode then
+                local keep = onNode(node, 0, false)
+                if keep == false then break end
+            end
+        else
+            if onNode then
+                local keep = onNode(node, depth, det)
+                if keep == false then break end
+            end
+        end
+        pushChildren(node, depth, det)
+        if stats.processed % yieldEvery == 0 then
+            task.wait()
+        end
+    end
+    stats.elapsed = os.clock() - t0
+    return stats
+end
+
+function Scan.summaryText(snap)
+    if not snap then return "no snapshot yet" end
+    return string.format("%d nodes (visited %d) in %.2fs via %s%s%s%s",
+        snap.count or 0, snap.visited or 0, snap.elapsed or 0,
+        snap.usedFast and "GetDescendants" or "DFS",
+        snap.includeDetached and (", detached " .. tostring(#(snap.detached or {}))) or "",
+        snap.capped and ", CAPPED at maxVisited" or "",
+        snap.cancelled and ", CANCELLED" or "")
+end
+
 
 -- ---------------------------------------------------------------- script scanning + dumping
 
@@ -584,6 +1106,18 @@ Scripts.state = {
     totalBytes = 0,
     visited = 0,
     lastScanAt = 0,
+    byInst = {},
+    duplicates = 0,
+    bytecodeCount = 0,
+    methodCounts = {},
+    cancelled = false,
+    elapsed = 0,
+    phase = "idle",
+    watchEnabled = false,
+    watchTask = false,
+    watchNew = 0,
+    watchRemoved = 0,
+    lastWatchAt = nil,
 }
 
 function Scripts.isContainer(inst)
@@ -601,110 +1135,240 @@ function Scripts.isContainer(inst)
     return cls == "Script" or cls == "LocalScript" or cls == "ModuleScript"
 end
 
+-- Returns source, method, errorReason, bytecode, attempts
+-- Bytecode is fetched even when .Source exists so storeBytecode can save the
+-- compiled chunk next to the source; it doubles as the decompile fallback.
 function Scripts.extract(obj)
-    local okS, src = pcall(function()
+    local attempts = {}
+    local bytecode = nil
+    if Cap.has("getscriptbytecode") then
+        local okB, bc = pcall(getscriptbytecode, obj)
+        if okB and type(bc) == "string" and #bc > 0 then
+            if #bc > Config.maxBytecodeBytes then
+                attempts[#attempts + 1] = "bytecode over cap (" .. tostring(#bc) .. " > " .. tostring(Config.maxBytecodeBytes) .. ")"
+            else
+                bytecode = bc
+            end
+        elseif okB and bc ~= nil then
+            attempts[#attempts + 1] = "getscriptbytecode returned " .. T.rtype(bc)
+        else
+            attempts[#attempts + 1] = "getscriptbytecode failed"
+        end
+    else
+        attempts[#attempts + 1] = "no getscriptbytecode"
+    end
+
+    local okS, raw = pcall(function()
         return obj.Source
     end)
-    if okS and type(src) == "string" and #src > 0 then
-        return src, "Source"
+    if okS and type(raw) == "string" and #raw > 0 then
+        return raw, "Source", nil, bytecode, attempts
     end
+    if okS and type(raw) == "string" then
+        attempts[#attempts + 1] = "Source empty"
+    else
+        attempts[#attempts + 1] = "Source unreadable"
+    end
+
     if Cap.has("decompile") then
         local okD, res = pcall(decompile, obj)
         if okD and type(res) == "string" and #res > 0 then
-            return res, "decompile(script)"
+            return res, "decompile(script)", nil, bytecode, attempts
         end
-        if Cap.has("getscriptbytecode") then
-            local okB, bc = pcall(getscriptbytecode, obj)
-            if okB and bc ~= nil then
-                local okD2, res2 = pcall(decompile, bc)
-                if okD2 and type(res2) == "string" and #res2 > 0 then
-                    return res2, "decompile(getscriptbytecode)"
-                end
+        attempts[#attempts + 1] = "decompile(script) empty/error"
+        if bytecode then
+            local okD2, res2 = pcall(decompile, bytecode)
+            if okD2 and type(res2) == "string" and #res2 > 0 then
+                return res2, "decompile(getscriptbytecode)", nil, bytecode, attempts
             end
+            attempts[#attempts + 1] = "decompile(bytecode) empty/error"
         end
+    else
+        attempts[#attempts + 1] = "no decompile"
     end
-    if okS and type(src) == "string" and #src == 0 then
-        return nil, nil, "empty Source and no decompiler output"
+
+    local tail = table.concat(attempts, "; ")
+    if bytecode then
+        return nil, nil, "bytecode captured (" .. tostring(#bytecode) .. " bytes) but no decompiler output: " .. tail, bytecode, attempts
     end
-    return nil, nil, "no source method available"
+    if okS and type(raw) == "string" and #raw == 0 then
+        return nil, nil, "empty Source and no decompiler output: " .. tail, nil, attempts
+    end
+    return nil, nil, "no source method available: " .. tail, nil, attempts
 end
 
-function Scripts.scan(onProgress)
+function Scripts.requiresFromSource(src)
+    local out = {}
+    local seen = {}
+    if type(src) ~= "string" or src == "" then return out end
+    local sample = string.sub(src, 1, 262144)
+    for expr in string.gmatch(sample, "require%s*%(%s*([^%\n%)]+)%)") do
+        local e = string.match(expr, "^%s*(.-)%s*$")
+        if e ~= "" and #e <= 180 and not seen[e] then
+            seen[e] = true
+            out[#out + 1] = e
+            if #out >= 16 then break end
+        end
+    end
+    return out
+end
+
+function Scripts.makeItem(node, detached)
+    local path = T.fullName(node)
+    if detached then path = "(detached) " .. path end
+    local item = {
+        path = path,
+        class = T.className(node),
+        inst = node,
+        detached = detached == true,
+    }
+    pcall(function() item.runContext = tostring(node.RunContext) end)
+    pcall(function() item.enabled = node.Enabled end)
+    local src, method, err, bytecode, attempts = Scripts.extract(node)
+    item.attempts = attempts
+    if bytecode and Config.storeBytecode then
+        item.bytecode = bytecode
+        item.bytecodeBytes = #bytecode
+    end
+    if src then
+        local bytes = #src
+        item.bytes = bytes
+        item.method = method
+        item.hash = T.hashString(src)
+        if bytes > Config.maxScriptBytes then
+            src = string.sub(src, 1, Config.maxScriptBytes) .. "\n--[[ UltraDumper: truncated at " .. tostring(Config.maxScriptBytes) .. " bytes ]]"
+            item.capped = true
+        end
+        item.source = src
+        item.requires = Scripts.requiresFromSource(src)
+    else
+        item.bytes = 0
+        item.error = err or "no source"
+    end
+    return item
+end
+
+function Scripts.scan(optsOrCb, maybeCb)
+    local opts, onProgress
+    if type(optsOrCb) == "function" then
+        opts = {}
+        onProgress = optsOrCb
+    else
+        opts = optsOrCb or {}
+        onProgress = maybeCb
+    end
     if Scripts.state.scanning then
         return false, "scan already running"
     end
     Scripts.state.scanning = true
+    Scripts.state.phase = "snapshot"
+    Scan.resetCancel()
+    local t0 = os.clock()
     local items = {}
     local totalBytes = 0
     local visited = 0
     local count = 0
     local okRun, errRun = pcall(function()
-        local stack = { game }
-        while #stack > 0 and visited < MAX_SCAN_VISITED do
-            local node = table.remove(stack)
-            visited = visited + 1
-            if node ~= game and Scripts.isContainer(node) then
-                count = count + 1
-                local path = T.fullName(node)
-                local cls = T.className(node)
+        local snap = Scan.snapshot({
+            force = opts.force ~= false,
+            fast = opts.fast,
+            includeDetached = opts.includeDetached,
+            onProgress = function(done, total)
                 if onProgress then
-                    pcall(onProgress, count, path)
+                    pcall(onProgress, 0, string.format("snapshot %d/%d", done, total or 0))
                 end
-                local src, method, err = Scripts.extract(node)
-                if src then
-                    local bytes = #src
-                    local capped = false
-                    if bytes > MAX_SCRIPT_BYTES then
-                        src = string.sub(src, 1, MAX_SCRIPT_BYTES) .. "\n--[[ UltraDumper: truncated at " .. tostring(MAX_SCRIPT_BYTES) .. " bytes ]]"
-                        capped = true
-                    end
-                    if totalBytes + #src > MAX_SCRIPT_CACHE then
-                        items[#items + 1] = {
-                            path = path, class = cls, source = nil, method = method,
-                            bytes = bytes, capped = capped, error = "cache limit reached (16 MiB)",
-                        }
-                    else
-                        totalBytes = totalBytes + #src
-                        items[#items + 1] = {
-                            path = path, class = cls, source = src, method = method,
-                            bytes = #src, capped = capped,
-                        }
-                    end
-                else
-                    items[#items + 1] = {
-                        path = path, class = cls, source = nil, method = nil,
-                        bytes = 0, error = err or "no source",
-                    }
-                end
-                if count % 3 == 0 then
-                    task.wait()
-                end
+            end,
+        })
+        visited = snap.visited
+        Scripts.state.phase = "collect"
+        local containers = {}
+        for i = 1, #snap.nodes do
+            local node = snap.nodes[i]
+            if Scripts.isContainer(node) then
+                containers[#containers + 1] = node
             end
-            local okKids, kids = pcall(function()
-                return node:GetChildren()
-            end)
-            if okKids and kids then
-                for i = #kids, 1, -1 do
-                    stack[#stack + 1] = kids[i]
-                end
-            end
-            if visited % 250 == 0 then
+            if i % 5000 == 0 then
+                if Scan.isCancelled() then break end
                 task.wait()
             end
+        end
+        Scripts.state.phase = "extract"
+        local total = #containers
+        for ci = 1, total do
+            if Scan.isCancelled() then break end
+            local node = containers[ci]
+            count = count + 1
+            local detached = snap.detachedSet[node] == true
+            local item = Scripts.makeItem(node, detached)
+            if onProgress then
+                pcall(onProgress, count, item.path)
+            end
+            if item.source then
+                local n = #item.source
+                if totalBytes + n > Config.maxScriptCache then
+                    item.cacheSkipped = true
+                    item.error = "cache limit reached (" .. Config.maxScriptCache .. " bytes); raise maxScriptCache in Scanner tab"
+                    item.source = nil
+                else
+                    totalBytes = totalBytes + n
+                end
+            end
+            items[#items + 1] = item
+            if count % 4 == 0 then task.wait() end
         end
         table.sort(items, function(a, b)
             return a.path < b.path
         end)
     end)
     Scripts.state.scanning = false
+    Scripts.state.phase = "idle"
     if not okRun then
         return false, tostring(errRun)
+    end
+
+    local seenHash = {}
+    local dups, bytecodeCount, methodCounts = 0, 0, {}
+    for i = 1, #items do
+        local it = items[i]
+        if it.bytecode then bytecodeCount = bytecodeCount + 1 end
+        if it.method then
+            methodCounts[it.method] = (methodCounts[it.method] or 0) + 1
+        end
+        if it.hash and it.source then
+            local first = seenHash[it.hash]
+            if not first then
+                seenHash[it.hash] = i
+            elseif items[first] and items[first].source == it.source then
+                it.duplicateOf = first
+                dups = dups + 1
+            end
+        end
+    end
+    local byInst = {}
+    for i = 1, #items do
+        if items[i].inst then byInst[items[i].inst] = i end
     end
     Scripts.state.items = items
     Scripts.state.totalBytes = totalBytes
     Scripts.state.visited = visited
+    Scripts.state.byInst = byInst
+    Scripts.state.duplicates = dups
+    Scripts.state.bytecodeCount = bytecodeCount
+    Scripts.state.methodCounts = methodCounts
     Scripts.state.scanned = true
     Scripts.state.lastScanAt = os.time()
+    Scripts.state.cancelled = Scan.isCancelled()
+    Scripts.state.elapsed = os.clock() - t0
+    local failedCount = 0
+    for _, it in ipairs(items) do
+        if not it.source then failedCount = failedCount + 1 end
+    end
+    Dump.logLine(string.format(
+        "[scripts] scan: %d containers, %d with source, %d failed, %d duplicate, %d bytecode, visited %d, %.2fs",
+        #items, #items - failedCount, failedCount, dups, bytecodeCount, visited, Scripts.state.elapsed))
+    if Scripts.state.cancelled then
+        return false, string.format("scan cancelled after %d scripts (partial results kept)", #items)
+    end
     return true, count
 end
 
@@ -727,19 +1391,40 @@ function Scripts.buildIndex()
     lines[#lines + 1] = "# Ultra Dumper script index"
     lines[#lines + 1] = "# place " .. T.placeId() .. "  generated " .. T.timestamp()
     local withSrc, withoutSrc, bytes = Scripts.counts()
-    lines[#lines + 1] = string.format("# total %d  dumped %d  failed %d  cached %d bytes", #items, withSrc, withoutSrc, bytes)
+    lines[#lines + 1] = string.format("# total %d  dumped %d  failed %d  duplicate %d  bytecode %d  cached %d bytes",
+        #items, withSrc, withoutSrc, Scripts.state.duplicates or 0, Scripts.state.bytecodeCount or 0, bytes)
+    local methods = {}
+    for m, n in pairs(Scripts.state.methodCounts or {}) do
+        methods[#methods + 1] = m .. "=" .. n
+    end
+    table.sort(methods)
+    lines[#lines + 1] = "# extraction: " .. (#methods > 0 and table.concat(methods, ", ") or "none")
     lines[#lines + 1] = ""
     for i = 1, #items do
         local it = items[i]
+        local base = string.format("%03d_%s", i, T.sanitizeName(it.path))
         if it.source then
-            local file = string.format("scripts/%03d_%s.lua", i, T.sanitizeName(it.path))
-            lines[#lines + 1] = string.format("%03d | %s | %s | %d bytes | %s | %s", i, it.class or "?", it.method or "?", it.bytes or 0, file, it.path)
-            if it.capped then
-                lines[#lines + 1] = "      note: source truncated to 1 MiB"
-            end
+            local file = "scripts/" .. base .. ".lua"
+            lines[#lines + 1] = string.format("%03d | %s | %s | %d bytes | %s | %s",
+                i, it.class or "?", it.method or "?", it.bytes or 0, file, it.path)
+            local notes = {}
+            if it.capped then notes[#notes + 1] = "source truncated to " .. tostring(Config.maxScriptBytes) .. " bytes" end
+            if it.duplicateOf then notes[#notes + 1] = "duplicate of #" .. tostring(it.duplicateOf) end
+            if it.hash then notes[#notes + 1] = "hash=" .. it.hash end
+            if it.runContext and it.runContext ~= "" then notes[#notes + 1] = "context=" .. it.runContext end
+            if it.enabled ~= nil then notes[#notes + 1] = "enabled=" .. tostring(it.enabled) end
+            if it.bytecode then notes[#notes + 1] = "bytecode=bytecode/" .. base .. ".luac (" .. tostring(it.bytecodeBytes) .. "b)" end
+            if it.bytecodeError then notes[#notes + 1] = it.bytecodeError end
+            if it.detached then notes[#notes + 1] = "detached instance" end
+            if it.requires and #it.requires > 0 then notes[#notes + 1] = "requires: " .. table.concat(it.requires, " ; ") end
+            if #notes > 0 then lines[#lines + 1] = "      " .. table.concat(notes, " | ") end
         else
             lines[#lines + 1] = string.format("%03d | %s | FAILED | %s", i, it.class or "?", it.path)
             lines[#lines + 1] = "      reason: " .. tostring(it.error or "unknown")
+            if it.requires and #it.requires > 0 then
+                lines[#lines + 1] = "      requires: " .. table.concat(it.requires, " ; ")
+            end
+            if it.detached then lines[#lines + 1] = "      detached instance" end
         end
     end
     return table.concat(lines, "\n")
@@ -752,27 +1437,38 @@ function Scripts.dumpAllInternal()
     if not Scripts.state.scanned or #Scripts.state.items == 0 then
         Dump.logLine("[scripts] scanning game for scripts ...")
         local ok, resOrErr = Scripts.scan(function(count, path)
-            if count % 10 == 0 then
+            if count > 0 and count % 10 == 0 then
                 Dump.logLine(string.format("[scripts] found #%d %s", count, T.shortText(path, 90)))
             end
         end)
         if not ok then
-            error("scan failed: " .. tostring(resOrErr))
+            if #Scripts.state.items == 0 then
+                error("scan failed: " .. tostring(resOrErr))
+            end
+            Dump.logLine("[scripts] scan partial: " .. tostring(resOrErr))
         end
     end
     local folder = FS.scriptsFolder()
+    local bcFolder = FS.bytecodeFolder()
     FS.ensureFolder(FS.placeFolder())
     FS.ensureFolder(folder)
+    if Config.storeBytecode then FS.ensureFolder(bcFolder) end
     local items = Scripts.state.items
     local withSrc, withoutSrc, cachedBytes = Scripts.counts()
-    Dump.logLine(string.format("[scripts] %d containers - %d with source, %d failed, %d cached bytes", #items, withSrc, withoutSrc, cachedBytes))
-    local okCount, failCount = 0, 0
+    Dump.logLine(string.format("[scripts] %d containers - %d with source, %d failed, %d cached bytes",
+        #items, withSrc, withoutSrc, cachedBytes))
+    local okCount, failCount, bcCount = 0, 0, 0
     local allParts = {}
     local allBytes = 0
     for i = 1, #items do
+        if Scan.isCancelled() then
+            Dump.logLine("[scripts] cancelled during dump at #" .. tostring(i))
+            break
+        end
         local it = items[i]
+        local base = string.format("%03d_%s", i, T.sanitizeName(it.path))
         if it.source then
-            local fileName = string.format("%03d_%s.lua", i, T.sanitizeName(it.path))
+            local fileName = base .. ".lua"
             local okW, errW = FS.writeFile(folder .. "/" .. fileName, it.source)
             if okW then
                 okCount = okCount + 1
@@ -780,21 +1476,31 @@ function Scripts.dumpAllInternal()
                 failCount = failCount + 1
                 Dump.logLine("[scripts] write failed: " .. tostring(fileName) .. " -> " .. tostring(errW))
             end
-            if allBytes < MAX_ALL_SCRIPTS_BYTES then
+            if allBytes < Config.maxAllScriptsBytes then
                 local header = "\n-- ============================================================\n"
                     .. "-- [" .. string.format("%03d", i) .. "] " .. it.path
-                    .. "  (" .. tostring(it.method or "?") .. ", " .. tostring(it.bytes or #it.source) .. " bytes)\n"
+                    .. "  (" .. tostring(it.method or "?") .. ", " .. tostring(it.bytes or #it.source) .. " bytes"
+                    .. (it.hash and (", hash " .. it.hash) or "")
+                    .. (it.duplicateOf and (", duplicate of #" .. tostring(it.duplicateOf)) or "") .. ")\n"
                     .. "-- ============================================================\n"
                 local piece = header .. it.source .. "\n"
-                local remaining = MAX_ALL_SCRIPTS_BYTES - allBytes
+                local remaining = Config.maxAllScriptsBytes - allBytes
                 if #piece > remaining then
-                    piece = string.sub(piece, 1, remaining) .. "\n--[[ UltraDumper: all_scripts.txt truncated at 16 MiB ]]\n"
+                    piece = string.sub(piece, 1, remaining) .. "\n--[[ UltraDumper: all_scripts.txt truncated at " .. tostring(Config.maxAllScriptsBytes) .. " bytes ]]\n"
                 end
                 allParts[#allParts + 1] = piece
                 allBytes = allBytes + #piece
             end
         else
             failCount = failCount + 1
+        end
+        if Config.storeBytecode and it.bytecode then
+            local okB = FS.writeFile(bcFolder .. "/" .. base .. ".luac", it.bytecode)
+            if okB then
+                bcCount = bcCount + 1
+            else
+                Dump.logLine("[scripts] bytecode write failed: " .. base .. ".luac")
+            end
         end
         if i % 4 == 0 then
             task.wait()
@@ -811,7 +1517,7 @@ function Scripts.dumpAllInternal()
     if not okAll then
         Dump.logLine("[scripts] all_scripts.txt write failed: " .. tostring(errAll))
     end
-    Dump.logLine(string.format("[scripts] done: %d written, %d failed -> %s/", okCount, failCount, folder))
+    Dump.logLine(string.format("[scripts] done: %d written, %d failed, %d bytecode -> %s/", okCount, failCount, bcCount, folder))
     return okCount, failCount
 end
 
@@ -828,15 +1534,108 @@ function Scripts.dumpSingle(index)
     end
     FS.ensureFolder(FS.placeFolder())
     FS.ensureFolder(FS.scriptsFolder())
-    local fileName = string.format("%03d_%s.lua", index, T.sanitizeName(it.path))
-    local ok, err = FS.writeFile(FS.scriptsFolder() .. "/" .. fileName, it.source)
+    local base = string.format("%03d_%s", index, T.sanitizeName(it.path))
+    local ok, err = FS.writeFile(FS.scriptsFolder() .. "/" .. base .. ".lua", it.source)
+    local bcNote = ""
+    if ok and it.bytecode then
+        FS.ensureFolder(FS.bytecodeFolder())
+        local okB = FS.writeFile(FS.bytecodeFolder() .. "/" .. base .. ".luac", it.bytecode)
+        bcNote = okB and " + bytecode" or ""
+    end
     if ok then
-        UI.notify("Saved", FS.scriptsFolder() .. "/" .. fileName, "ok")
-        Dump.logLine("[scripts] saved single: " .. fileName)
+        UI.notify("Saved", FS.scriptsFolder() .. "/" .. base .. ".lua" .. bcNote, "ok")
+        Dump.logLine("[scripts] saved single: " .. base .. ".lua" .. bcNote)
         return true
     end
     UI.notify("Save failed", tostring(err), "error")
     return false, err
+end
+
+function Scripts.watchTick()
+    if Scripts.state.scanning then return end
+    local snap = Scan.snapshot({ force = true, cache = false })
+    if snap.cancelled then return end
+    local seen = {}
+    local newContainers = {}
+    local byInst = Scripts.state.byInst or {}
+    for i = 1, #snap.nodes do
+        local node = snap.nodes[i]
+        if byInst[node] then
+            seen[node] = true
+        elseif Scripts.isContainer(node) then
+            newContainers[#newContainers + 1] = node
+        end
+        if i % 5000 == 0 then
+            if Scan.isCancelled() then return end
+            task.wait()
+        end
+    end
+    local removed = 0
+    local kept = {}
+    for _, it in ipairs(Scripts.state.items) do
+        if it.inst and byInst[it.inst] and not seen[it.inst] then
+            removed = removed + 1
+        else
+            kept[#kept + 1] = it
+        end
+    end
+    local added = 0
+    local totalBytes = Scripts.state.totalBytes or 0
+    for _, node in ipairs(newContainers) do
+        local detached = snap.detachedSet[node] == true
+        local item = Scripts.makeItem(node, detached)
+        if item.source then
+            local n = #item.source
+            if totalBytes + n <= Config.maxScriptCache then
+                totalBytes = totalBytes + n
+            else
+                item.source = nil
+                item.error = "cache limit reached (" .. Config.maxScriptCache .. " bytes)"
+            end
+        end
+        kept[#kept + 1] = item
+        added = added + 1
+        Dump.logLine("[watch] new script: " .. item.path)
+    end
+    if added > 0 or removed > 0 then
+        table.sort(kept, function(a, b) return a.path < b.path end)
+        Scripts.state.items = kept
+        Scripts.state.byInst = {}
+        for i = 1, #kept do
+            if kept[i].inst then Scripts.state.byInst[kept[i].inst] = i end
+        end
+        Scripts.state.totalBytes = totalBytes
+        Scripts.state.watchNew = (Scripts.state.watchNew or 0) + added
+        Scripts.state.watchRemoved = (Scripts.state.watchRemoved or 0) + removed
+        Scripts.state.scanned = true
+        Dump.logLine(string.format("[watch] +%d new, -%d removed, total %d", added, removed, #kept))
+    end
+    Scripts.state.lastWatchAt = os.time()
+end
+
+function Scripts.startWatch(interval)
+    if interval then Config.set("watchInterval", interval) end
+    Scripts.state.watchEnabled = true
+    if Scripts.state.watchTask then return true end
+    Scripts.state.watchTask = true
+    task.spawn(function()
+        while ALIVE and Scripts.state.watchEnabled do
+            local iv = Config.watchInterval
+            task.wait(iv)
+            if ALIVE and Scripts.state.watchEnabled then
+                local ok, err = pcall(Scripts.watchTick)
+                if not ok then
+                    Dump.logLine("[watch] error: " .. tostring(err))
+                end
+            end
+        end
+        Scripts.state.watchTask = false
+    end)
+    return true
+end
+
+function Scripts.stopWatch()
+    Scripts.state.watchEnabled = false
 end
 
 
@@ -850,6 +1649,7 @@ Spy.state = {
     lastByRemote = {},
     dirty = false,
     hookError = nil,
+    totalCaptured = 0,
 }
 
 Spy.REMOTE_CLASSES = {
@@ -879,6 +1679,27 @@ function Spy.isRemote(inst)
     return ok and res == true
 end
 
+-- Count live handlers on a remote's client/server signals when the executor
+-- exposes getconnections. Read-only inventory, no hook installed.
+function Spy.connectionInfo(inst)
+    if not Cap.has("getconnections") then return nil end
+    local parts = {}
+    local names = { "OnClientEvent", "OnServerEvent", "OnClientInvoke", "OnInvoke" }
+    for _, name in ipairs(names) do
+        local okSig, sig = pcall(function()
+            return inst[name]
+        end)
+        if okSig and sig then
+            local okC, conns = pcall(getconnections, sig)
+            if okC and type(conns) == "table" and #conns > 0 then
+                parts[#parts + 1] = name .. "=" .. tostring(#conns)
+            end
+        end
+    end
+    if #parts > 0 then return table.concat(parts, ",") end
+    return nil
+end
+
 function Spy.record(inst, method, packed)
     if not Spy.state.enabled then return end
     if not Spy.isRemote(inst) then return end
@@ -895,15 +1716,36 @@ function Spy.record(inst, method, packed)
     }
     entry.snippet = T.luaInstancePath(inst) .. ":" .. method .. "(" .. argsCode .. ")"
     table.insert(Spy.state.calls, 1, entry)
-    while #Spy.state.calls > MAX_SPY_CALLS do
+    while #Spy.state.calls > Config.maxSpyCalls do
         table.remove(Spy.state.calls)
     end
+    local prev = Spy.state.lastByRemote[inst]
     Spy.state.lastByRemote[inst] = {
         method = method,
         argsCode = argsCode,
         complete = complete,
         clock = entry.clock,
+        count = ((prev and prev.count) or 0) + 1,
+        returnsCode = nil,
+        returnsComplete = nil,
     }
+    Spy.state.totalCaptured = (Spy.state.totalCaptured or 0) + 1
+    Spy.state.dirty = true
+end
+
+function Spy.recordReturn(inst, method, packed)
+    if not Spy.state.enabled then return end
+    local code, complete = T.serializeArgsPacked(packed)
+    local last = Spy.state.lastByRemote[inst]
+    if last and last.method == method then
+        last.returnsCode = code
+        last.returnsComplete = complete
+    end
+    local c = Spy.state.calls[1]
+    if c and c.inst == inst and c.method == method then
+        c.returnsCode = code
+        c.returnsComplete = complete
+    end
     Spy.state.dirty = true
 end
 
@@ -917,9 +1759,13 @@ function Spy.start()
         UI.notify("Spy unavailable", Spy.state.hookError, "error")
         return false
     end
+    local unpackFn = table.unpack or unpack
     local hookFn = function(self, ...)
-        local okM, method = pcall(getnamecallmethod)
-        if okM and Spy.state.enabled and Spy.METHODS[method] then
+        local method = nil
+        local okM, m = pcall(getnamecallmethod)
+        if okM then method = m end
+        local tracked = false
+        if method and Spy.METHODS[method] then
             local okT, isInst = pcall(TYPE_OF, self)
             if okT and isInst == "Instance" then
                 local skip = false
@@ -931,14 +1777,20 @@ function Spy.start()
                 end
                 if not skip and Spy.state.enabled then
                     pcall(Spy.record, self, method, T.packArgs(...))
+                    tracked = true
                 end
             end
         end
         local old = Spy.state.oldNamecall
-        if old then
-            return old(self, ...)
+        if not old then
+            return nil
         end
-        return nil
+        if tracked and (method == "InvokeServer" or method == "Invoke") then
+            local packed = T.packArgs(old(self, ...))
+            pcall(Spy.recordReturn, self, method, packed)
+            return unpackFn(packed, 1, packed.n)
+        end
+        return old(self, ...)
     end
     if type(newcclosure) == "function" then
         local okW, wrapped = pcall(newcclosure, hookFn)
@@ -1003,12 +1855,16 @@ function Spy.logText()
     local lines = {}
     lines[#lines + 1] = "-- Ultra Dumper remote spy log"
     lines[#lines + 1] = "-- place " .. T.placeId() .. "  generated " .. T.timestamp()
+    lines[#lines + 1] = "-- captured " .. tostring(Spy.state.totalCaptured or 0) .. " calls, showing " .. tostring(#Spy.state.calls)
     lines[#lines + 1] = ""
     for i = #Spy.state.calls, 1, -1 do
         local c = Spy.state.calls[i]
         local line = "[" .. c.clock .. "] (" .. c.class .. ") " .. c.snippet
         if not c.complete then
             line = line .. "  -- args truncated"
+        end
+        if c.returnsCode and c.returnsCode ~= "" then
+            line = line .. "  -- returns: " .. c.returnsCode
         end
         lines[#lines + 1] = line
     end
@@ -1028,56 +1884,116 @@ end
 
 -- ---------------------------------------------------------------- remote inventory
 
-function Remotes.scan()
+Remotes.state = {
+    items = {},
+    lastScanAt = 0,
+    elapsed = 0,
+}
+
+function Remotes.scan(opts)
+    opts = opts or {}
+    local t0 = os.clock()
+    local snap = Scan.snapshot({
+        force = opts.force,
+        cache = opts.cache,
+        includeDetached = opts.includeDetached,
+    })
     local items = {}
-    local stack = { game }
-    local visited = 0
-    while #stack > 0 and visited < MAX_SCAN_VISITED do
-        local node = table.remove(stack)
-        visited = visited + 1
+    for i = 1, #snap.nodes do
+        local node = snap.nodes[i]
         if node ~= game and Spy.isRemote(node) then
-            items[#items + 1] = {
+            local detached = snap.detachedSet[node] == true
+            local path = T.fullName(node)
+            if detached then path = "(detached) " .. path end
+            local item = {
                 inst = node,
-                path = T.fullName(node),
+                path = path,
                 segments = T.pathSegments(node),
                 class = T.className(node),
+                detached = detached,
+                inbound = Spy.connectionInfo(node),
             }
+            pcall(function() item.attrs = node:GetAttributes() end)
+            pcall(function() item.tags = node:GetTags() end)
+            items[#items + 1] = item
         end
-        local okKids, kids = pcall(function()
-            return node:GetChildren()
-        end)
-        if okKids and kids then
-            for i = #kids, 1, -1 do
-                stack[#stack + 1] = kids[i]
-            end
-        end
-        if visited % 400 == 0 then
+        if i % 10000 == 0 then
+            if Scan.isCancelled() then break end
             task.wait()
         end
     end
     table.sort(items, function(a, b)
         return a.path < b.path
     end)
+    Remotes.state.items = items
+    Remotes.state.lastScanAt = os.time()
+    Remotes.state.elapsed = os.clock() - t0
     return items
+end
+
+function Remotes.plainItems(items)
+    local out = {}
+    for i = 1, #items do
+        local r = items[i]
+        local last = Spy.state.lastByRemote[r.inst]
+        out[i] = {
+            name = r.inst and T.safeName(r.inst) or nil,
+            path = r.path,
+            class = r.class,
+            detached = r.detached == true,
+            inbound = r.inbound,
+            attrs = r.attrs and T.jsonSafe(r.attrs) or nil,
+            tags = r.tags,
+            lastCall = last and {
+                method = last.method,
+                args = last.argsCode,
+                complete = last.complete,
+                returns = last.returnsCode,
+                clock = last.clock,
+                count = last.count,
+            } or nil,
+        }
+    end
+    return out
 end
 
 function Remotes.dumpInternal()
     FS.ensureFolder(FS.placeFolder())
     local items = Remotes.scan()
+    local classCounts = {}
     local lines = {}
     lines[#lines + 1] = "# Ultra Dumper remote inventory"
     lines[#lines + 1] = "# place " .. T.placeId() .. "  generated " .. T.timestamp()
     lines[#lines + 1] = "# count " .. tostring(#items)
     lines[#lines + 1] = ""
     for _, r in ipairs(items) do
+        classCounts[r.class] = (classCounts[r.class] or 0) + 1
         local line = r.path .. "  [" .. r.class .. "]"
+        if r.inbound then
+            line = line .. "  inbound=" .. r.inbound
+        end
+        if r.attrs and next(r.attrs) ~= nil then
+            local okJ, json = pcall(function()
+                return HttpService:JSONEncode(T.jsonSafe(r.attrs))
+            end)
+            if okJ and type(json) == "string" then
+                line = line .. "  attrs=" .. json
+            end
+        end
+        if r.tags and #r.tags > 0 then
+            line = line .. "  tags=" .. table.concat(r.tags, ",")
+        end
         local last = Spy.state.lastByRemote[r.inst]
         if last then
-            line = line .. string.format("  last=%s(%s) @ %s", last.method, last.argsCode or "", last.clock or "?")
+            line = line .. string.format("  last=%s(%s) x%d @ %s", last.method, last.argsCode or "", last.count or 1, last.clock or "?")
             if not last.complete then
                 line = line .. " (args truncated)"
             end
+            if last.returnsCode and last.returnsCode ~= "" then
+                line = line .. " returns=(" .. last.returnsCode .. ")"
+            end
         end
+        if r.detached then line = line .. "  detached" end
         lines[#lines + 1] = line
     end
     local ok, err = FS.writeFile(FS.placeFolder() .. "/remotes.txt", table.concat(lines, "\n"))
@@ -1085,6 +2001,17 @@ function Remotes.dumpInternal()
         Dump.logLine(string.format("[remotes] %d found -> %s/remotes.txt", #items, FS.placeFolder()))
     else
         Dump.logLine("[remotes] write failed: " .. tostring(err))
+    end
+    local okJ, json = pcall(function()
+        return HttpService:JSONEncode(Remotes.plainItems(items))
+    end)
+    if okJ and type(json) == "string" then
+        local okW, errW = FS.writeFile(FS.placeFolder() .. "/remotes.json", json)
+        if okW then
+            Dump.logLine("[remotes] json -> " .. FS.placeFolder() .. "/remotes.json")
+        else
+            Dump.logLine("[remotes] remotes.json write failed: " .. tostring(errW))
+        end
     end
     return ok, err, items
 end
@@ -1112,8 +2039,61 @@ function T.jsonSafe(v, depth)
     return tostring(v)
 end
 
-function T.instanceExtra(inst)
-    local extra = ""
+T.DETAIL_PROPS = {
+    { "ValueBase", { "Value" } },
+    { "Sound", { "SoundId", "Volume", "Playing", "Looped", "PlaybackSpeed" } },
+    { "Decal", { "Texture", "Transparency", "ZIndex" } },
+    { "Texture", { "Texture", "Transparency" } },
+    { "ImageLabel", { "Image", "ImageTransparency" } },
+    { "ImageButton", { "Image", "ImageTransparency" } },
+    { "MeshPart", { "MeshId", "TextureID", "RenderFidelity", "CollisionFidelity" } },
+    { "SpecialMesh", { "MeshId", "TextureId", "MeshType" } },
+    { "Animation", { "AnimationId" } },
+    { "ParticleEmitter", { "Texture", "Rate", "Enabled" } },
+    { "Beam", { "Texture", "Enabled" } },
+    { "Trail", { "Texture", "Enabled" } },
+    { "SurfaceAppearance", { "ColorMap", "NormalMap", "RoughnessMap", "MetalnessMap" } },
+    { "Tool", { "RequiresHandle", "Enabled" } },
+    { "ClickDetector", { "MaxActivationDistance" } },
+    { "ProximityPrompt", { "ActionText", "ObjectText", "Enabled", "HoldDuration", "KeyboardKeyCode", "MaxActivationDistance" } },
+    { "TextLabel", { "Text" } },
+    { "TextButton", { "Text" } },
+    { "TextBox", { "Text", "PlaceholderText" } },
+    { "Sky", { "SkyboxBk", "SkyboxDn", "SkyboxFt", "SkyboxLf", "SkyboxRt", "SkyboxUp" } },
+}
+
+function T.detailExtra(inst)
+    local out = {}
+    for _, entry in ipairs(T.DETAIL_PROPS) do
+        if T.hasTagged(inst, entry[1]) then
+            for _, prop in ipairs(entry[2]) do
+                local ok, v = pcall(function()
+                    return inst[prop]
+                end)
+                if ok and v ~= nil then
+                    local rendered
+                    local tv = type(v)
+                    if tv == "string" then
+                        if #v > 160 then v = string.sub(v, 1, 160) .. "..." end
+                        rendered = T.luaQuote(v)
+                    elseif tv == "number" then
+                        rendered = T.fmtNum(v)
+                    elseif tv == "boolean" then
+                        rendered = tostring(v)
+                    else
+                        local okL, s = pcall(T.luaValue, v, 0, {})
+                        rendered = okL and s or tostring(v)
+                    end
+                    out[#out + 1] = prop .. "=" .. rendered
+                end
+            end
+        end
+    end
+    return out
+end
+
+function T.instanceExtra(inst, detail)
+    local parts = {}
     local okA, attrs = pcall(function()
         return inst:GetAttributes()
     end)
@@ -1122,88 +2102,507 @@ function T.instanceExtra(inst)
             return HttpService:JSONEncode(T.jsonSafe(attrs))
         end)
         if okJ and type(json) == "string" then
-            extra = extra .. " attrs=" .. json
+            parts[#parts + 1] = "attrs=" .. json
         else
-            extra = extra .. " attrs=<unencodable>"
+            parts[#parts + 1] = "attrs=<unencodable>"
         end
     end
     local okT, tags = pcall(function()
         return inst:GetTags()
     end)
     if okT and type(tags) == "table" and #tags > 0 then
-        extra = extra .. " tags=" .. table.concat(tags, ",")
+        parts[#parts + 1] = "tags=" .. table.concat(tags, ",")
     end
-    return extra
+    if detail then
+        local okD, list = pcall(T.detailExtra, inst)
+        if okD and type(list) == "table" then
+            for _, item in ipairs(list) do
+                parts[#parts + 1] = item
+            end
+        end
+    end
+    if #parts == 0 then return "" end
+    return " " .. table.concat(parts, " ")
 end
 
 function Dump.treeInternal()
     FS.ensureFolder(FS.placeFolder())
     Dump.logLine("[tree] walking game...")
+    local t0 = os.clock()
     local lines = {}
     local bytes = 0
     local nodes = 0
     local truncated = false
-    lines[#lines + 1] = "game [DataModel]" .. (function()
-        local ok, extra = pcall(T.instanceExtra, game)
-        return (ok and extra) or ""
-    end)()
-    local stack = {}
-    local function pushChildren(node, depth)
-        local okKids, kids = pcall(function()
-            return node:GetChildren()
-        end)
-        if not okKids or not kids then return end
-        local okSort = pcall(table.sort, kids, function(a, b)
-            local an = T.safeName(a)
-            local bn = T.safeName(b)
-            if an == bn then
-                return T.className(a) < T.className(b)
-            end
-            return an < bn
-        end)
-        for i = #kids, 1, -1 do
-            stack[#stack + 1] = { inst = kids[i], depth = depth + 1 }
-        end
-    end
-    pushChildren(game, 0)
-    while #stack > 0 do
-        if nodes >= MAX_TREE_NODES or bytes >= MAX_TREE_TEXT then
+    local cancelled = false
+    local detachedHeader = false
+    local function add(line)
+        if bytes + #line + 1 > Config.maxTreeText then
             truncated = true
-            break
-        end
-        local entry = table.remove(stack)
-        local inst = entry.inst
-        local depth = entry.depth
-        nodes = nodes + 1
-        local okLine, line = pcall(function()
-            local extra = T.instanceExtra(inst)
-            return string.rep("  ", depth) .. T.safeName(inst) .. " [" .. T.className(inst) .. "]" .. extra
-        end)
-        if not okLine then
-            line = string.rep("  ", depth) .. "<?> [<error>]"
+            return false
         end
         lines[#lines + 1] = line
         bytes = bytes + #line + 1
-        pushChildren(inst, depth)
-        if nodes % 300 == 0 then
-            Dump.logLine(string.format("[tree] %d nodes ...", nodes))
-            task.wait()
-        end
+        return true
     end
-    if truncated then
-        lines[#lines + 1] = "-- [[UltraDumper: tree truncated at " .. tostring(nodes) .. " nodes / " .. tostring(bytes) .. " bytes]]"
+    add("game [DataModel]" .. T.instanceExtra(game, false))
+    local stats = Scan.walk({
+        maxNodes = Config.maxTreeNodes,
+        includeDetached = true,
+        onNode = function(inst, depth, det)
+            nodes = nodes + 1
+            if det and not detachedHeader then
+                if not add("-- detached instances (outside game) --") then return false end
+                detachedHeader = true
+            end
+            local okLine, line = pcall(function()
+                return string.rep("  ", depth) .. T.safeName(inst) .. " [" .. T.className(inst) .. "]" .. T.instanceExtra(inst, true)
+            end)
+            if not okLine then
+                line = string.rep("  ", depth) .. "<?> [<error>]"
+            end
+            if not add(line) then return false end
+            if nodes % 500 == 0 then
+                Dump.logLine(string.format("[tree] %d nodes ...", nodes))
+            end
+            return true
+        end,
+    })
+    truncated = truncated or stats.capped
+    cancelled = stats.cancelled
+    if cancelled then
+        add("-- [[UltraDumper: tree cancelled at " .. tostring(nodes) .. " nodes]]")
+    elseif truncated then
+        add("-- [[UltraDumper: tree truncated at " .. tostring(nodes) .. " nodes / " .. tostring(bytes) .. " bytes]]")
     end
     local content = table.concat(lines, "\n")
-    if #content > MAX_TREE_TEXT then
-        content = string.sub(content, 1, MAX_TREE_TEXT) .. "\n-- [[UltraDumper: tree.txt truncated at 8 MiB]]"
+    if #content > Config.maxTreeText then
+        content = string.sub(content, 1, Config.maxTreeText) .. "\n-- [[UltraDumper: tree.txt truncated at " .. tostring(Config.maxTreeText) .. " bytes]]"
     end
     local ok, err = FS.writeFile(FS.placeFolder() .. "/tree.txt", content)
     if ok then
-        Dump.logLine(string.format("[tree] %d nodes, %d bytes -> %s/tree.txt", nodes, #content, FS.placeFolder()))
+        Dump.logLine(string.format("[tree] %d nodes, %d bytes, %.2fs -> %s/tree.txt", nodes, #content, os.clock() - t0, FS.placeFolder()))
     else
         Dump.logLine("[tree] write failed: " .. tostring(err))
     end
     return ok, err, nodes
+end
+
+-- ---------------------------------------------------------------- properties dump
+
+Dump.PROP_SCHEMA = {
+    { "BasePart", { "Position", "Size", "Orientation", "Anchored", "CanCollide", "CanTouch", "CanQuery",
+        "Transparency", "Reflectance", "Material", "Color", "BrickColor", "CastShadow", "Massless", "Shape",
+        "AssemblyLinearVelocity", "AssemblyAngularVelocity" } },
+    { "Model", { "PrimaryPart", "WorldPivot" } },
+    { "Humanoid", { "Health", "MaxHealth", "WalkSpeed", "JumpPower", "JumpHeight", "HipHeight", "MoveDirection",
+        "RigType", "DisplayDistanceType", "HealthDisplayDistance" } },
+    { "Player", { "DisplayName", "UserId", "AccountAge", "Team", "Character", "CameraMode", "Neutral" } },
+    { "Camera", { "FieldOfView", "CameraType", "CameraSubject", "CFrame", "Focus" } },
+    { "ValueBase", { "Value" } },
+    { "GuiObject", { "Visible", "Position", "Size", "AbsolutePosition", "AbsoluteSize", "BackgroundTransparency",
+        "BackgroundColor3", "ZIndex", "Rotation", "AnchorPoint", "LayoutOrder", "Active" } },
+    { "TextLabel", { "Text", "TextColor3", "TextSize", "Font", "TextScaled", "TextWrapped", "TextXAlignment" } },
+    { "TextButton", { "Text", "TextColor3", "TextSize", "Font", "TextScaled", "TextWrapped", "TextXAlignment" } },
+    { "TextBox", { "Text", "PlaceholderText", "TextColor3", "TextSize", "Font", "TextScaled", "TextWrapped" } },
+    { "ImageLabel", { "Image", "ImageColor3", "ImageTransparency", "ScaleType", "ImageRectOffset", "ImageRectSize", "SliceCenter" } },
+    { "ImageButton", { "Image", "ImageColor3", "ImageTransparency", "ScaleType", "ImageRectOffset", "ImageRectSize", "SliceCenter" } },
+    { "Sound", { "SoundId", "Volume", "Playing", "Looped", "PlaybackSpeed", "SoundGroup" } },
+    { "Attachment", { "Position", "Orientation", "WorldPosition", "Visible" } },
+    { "Tool", { "RequiresHandle", "CanBeDropped", "Enabled", "Grip" } },
+    { "Team", { "TeamColor", "Score" } },
+    { "Decal", { "Texture", "Transparency", "ZIndex", "Face" } },
+    { "Texture", { "Texture", "Transparency", "StudsPerTileU", "StudsPerTileV" } },
+    { "MeshPart", { "MeshId", "TextureID", "RenderFidelity", "CollisionFidelity" } },
+    { "SpecialMesh", { "MeshId", "TextureId", "Scale", "MeshType" } },
+    { "Animation", { "AnimationId" } },
+    { "ParticleEmitter", { "Texture", "Rate", "Lifetime", "Speed", "SpreadAngle", "Enabled", "Acceleration", "Drag", "LightEmission" } },
+    { "Beam", { "Texture", "Enabled", "Width0", "Width1", "Transparency", "Color", "LightEmission" } },
+    { "Trail", { "Texture", "Enabled", "Lifetime", "MinLength", "FaceCamera" } },
+    { "SurfaceAppearance", { "ColorMap", "NormalMap", "RoughnessMap", "MetalnessMap", "AlphaMode" } },
+    { "Sky", { "SkyboxBk", "SkyboxDn", "SkyboxFt", "SkyboxLf", "SkyboxRt", "SkyboxUp", "StarCount", "SunAngularSize" } },
+    { "Lighting", { "ClockTime", "TimeOfDay", "Brightness", "Ambient", "OutdoorAmbient", "FogEnd", "FogStart",
+        "FogColor", "GlobalShadows", "EnvironmentDiffuseScale", "EnvironmentSpecularScale", "Technology",
+        "GeographicLatitude", "ExposureCompensation" } },
+    { "ProximityPrompt", { "ActionText", "ObjectText", "HoldDuration", "MaxActivationDistance", "Enabled",
+        "KeyboardKeyCode", "RequiresLineOfSight", "Style" } },
+    { "ClickDetector", { "MaxActivationDistance", "CursorIcon" } },
+    { "BaseScript", { "Enabled", "RunContext", "Disabled" } },
+    { "PointLight", { "Brightness", "Color", "Range", "Enabled", "Shadows" } },
+    { "SpotLight", { "Brightness", "Color", "Range", "Enabled", "Shadows", "Angle", "Face" } },
+    { "SurfaceLight", { "Brightness", "Color", "Range", "Enabled", "Shadows", "Angle", "Face" } },
+}
+
+function Dump.propsForInstance(inst)
+    local cls = T.className(inst)
+    local cached = Dump.propClassCache and Dump.propClassCache[cls]
+    if cached then return cached end
+    if not Dump.propClassCache then Dump.propClassCache = {} end
+    local props = {}
+    local seen = {}
+    for _, entry in ipairs(Dump.PROP_SCHEMA) do
+        if T.hasTagged(inst, entry[1]) then
+            for _, prop in ipairs(entry[2]) do
+                if not seen[prop] then
+                    seen[prop] = true
+                    props[#props + 1] = prop
+                end
+            end
+        end
+    end
+    Dump.propClassCache[cls] = props
+    return props
+end
+
+function Dump.propertiesInternal()
+    FS.ensureFolder(FS.placeFolder())
+    Dump.logLine("[properties] walking game...")
+    local t0 = os.clock()
+    Dump.propClassCache = {}
+    local lines = {}
+    lines[#lines + 1] = "# Ultra Dumper properties"
+    lines[#lines + 1] = "# place " .. T.placeId() .. "  generated " .. T.timestamp()
+    lines[#lines + 1] = "# path\tclass\tproperty\tvalue"
+    local rows = 0
+    local bytes = 0
+    local stopped = false
+    local function row(path, cls, key, value)
+        if rows >= Config.maxPropertyRows then
+            stopped = true
+            return false
+        end
+        local line = T.escapeField(path, 500) .. "\t" .. cls .. "\t" .. T.escapeField(key, 80)
+            .. "\t" .. T.escapeField(value, 400)
+        if bytes + #line + 1 > Config.maxPropertyText then
+            stopped = true
+            return false
+        end
+        lines[#lines + 1] = line
+        bytes = bytes + #line + 1
+        rows = rows + 1
+        return true
+    end
+    local stats = Scan.walk({
+        maxNodes = Config.maxTreeNodes,
+        includeDetached = true,
+        onNode = function(inst, depth, det)
+            local path = T.fullName(inst)
+            if det then path = "(detached) " .. path end
+            local cls = T.className(inst)
+            local props = Dump.propsForInstance(inst)
+            for i = 1, #props do
+                local prop = props[i]
+                local ok, v = pcall(function()
+                    return inst[prop]
+                end)
+                if ok and v ~= nil then
+                    local okV, rendered = pcall(T.luaValue, v, 0, {})
+                    if okV and type(rendered) == "string" then
+                        if not row(path, cls, prop, rendered) then return false end
+                    end
+                end
+            end
+            local okA, attrs = pcall(function()
+                return inst:GetAttributes()
+            end)
+            if okA and type(attrs) == "table" then
+                local keys = {}
+                for k in pairs(attrs) do keys[#keys + 1] = k end
+                table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
+                for _, k in ipairs(keys) do
+                    local okV, rendered = pcall(T.luaValue, attrs[k], 0, {})
+                    if okV and type(rendered) == "string" then
+                        if not row(path, cls, "@attr:" .. tostring(k), rendered) then return false end
+                    end
+                end
+            end
+            local okT, tags = pcall(function()
+                return inst:GetTags()
+            end)
+            if okT and type(tags) == "table" and #tags > 0 then
+                local sorted = {}
+                for _, tag in ipairs(tags) do sorted[#sorted + 1] = tostring(tag) end
+                table.sort(sorted)
+                if not row(path, cls, "@tags", table.concat(sorted, ",")) then return false end
+            end
+            return true
+        end,
+    })
+    if stopped or stats.capped then
+        lines[#lines + 1] = "-- [[UltraDumper: properties truncated at " .. tostring(rows) .. " rows / " .. tostring(bytes) .. " bytes]]"
+    elseif stats.cancelled then
+        lines[#lines + 1] = "-- [[UltraDumper: properties cancelled at " .. tostring(rows) .. " rows]]"
+    end
+    local content = table.concat(lines, "\n")
+    if #content > Config.maxPropertyText then
+        content = string.sub(content, 1, Config.maxPropertyText) .. "\n-- [[truncated at maxPropertyText]]"
+    end
+    local ok, err = FS.writeFile(FS.placeFolder() .. "/properties.txt", content)
+    if ok then
+        Dump.logLine(string.format("[properties] %d rows, %d bytes, %.2fs -> %s/properties.txt", rows, #content, os.clock() - t0, FS.placeFolder()))
+    else
+        Dump.logLine("[properties] write failed: " .. tostring(err))
+    end
+    return ok, err, rows
+end
+
+-- ---------------------------------------------------------------- asset id dump
+
+Dump.ASSET_PROPS = {
+    { "Sound", { "SoundId" } },
+    { "Decal", { "Texture" } },
+    { "Texture", { "Texture" } },
+    { "ImageLabel", { "Image" } },
+    { "ImageButton", { "Image" } },
+    { "MeshPart", { "MeshId", "TextureID" } },
+    { "SpecialMesh", { "MeshId", "TextureId" } },
+    { "Animation", { "AnimationId" } },
+    { "ParticleEmitter", { "Texture" } },
+    { "Beam", { "Texture" } },
+    { "Trail", { "Texture" } },
+    { "SurfaceAppearance", { "ColorMap", "NormalMap", "RoughnessMap", "MetalnessMap" } },
+    { "Sky", { "SkyboxBk", "SkyboxDn", "SkyboxFt", "SkyboxLf", "SkyboxRt", "SkyboxUp" } },
+    { "ScrollingFrame", { "TopImage", "MidImage", "BottomImage" } },
+}
+
+function Dump.assetPropsForInstance(inst)
+    local cls = T.className(inst)
+    local cache = Dump.assetClassCache
+    if not cache then
+        cache = {}
+        Dump.assetClassCache = cache
+    end
+    local cached = cache[cls]
+    if cached then return cached end
+    local props = {}
+    local seen = {}
+    for _, entry in ipairs(Dump.ASSET_PROPS) do
+        if T.hasTagged(inst, entry[1]) then
+            for _, prop in ipairs(entry[2]) do
+                if not seen[prop] then
+                    seen[prop] = true
+                    props[#props + 1] = prop
+                end
+            end
+        end
+    end
+    cache[cls] = props
+    return props
+end
+
+function Dump.assetsInternal()
+    FS.ensureFolder(FS.placeFolder())
+    Dump.logLine("[assets] collecting asset ids...")
+    local t0 = os.clock()
+    Dump.assetClassCache = {}
+    local assets = {}
+    local uniqueCount = 0
+    local totalRefs = 0
+    local capped = false
+    local function addId(id, owner)
+        if type(id) ~= "string" or id == "" then return end
+        if #id > 24 then return end
+        local rec = assets[id]
+        if not rec then
+            if uniqueCount >= Config.maxAssetRefs then
+                capped = true
+                return
+            end
+            rec = { id = id, count = 0, owners = {} }
+            assets[id] = rec
+            uniqueCount = uniqueCount + 1
+        end
+        rec.count = rec.count + 1
+        totalRefs = totalRefs + 1
+        if #rec.owners < 6 and rec.owners[#rec.owners] ~= owner then
+            rec.owners[#rec.owners + 1] = owner
+        end
+    end
+    local function addFromString(value, owner, allowBare)
+        if type(value) ~= "string" or value == "" then return end
+        local found = false
+        for id in string.gmatch(value, "rbxassetid://(%d+)") do
+            addId(id, owner)
+            found = true
+        end
+        if not found and allowBare and string.match(value, "^%d+$") then
+            addId(value, owner)
+        end
+    end
+    local stats = Scan.walk({
+        maxNodes = Config.maxTreeNodes,
+        includeDetached = true,
+        onNode = function(inst, depth, det)
+            local owner = T.fullName(inst)
+            if det then owner = "(detached) " .. owner end
+            local props = Dump.assetPropsForInstance(inst)
+            for i = 1, #props do
+                local ok, v = pcall(function()
+                    return inst[props[i]]
+                end)
+                if ok then
+                    addFromString(v, owner, true)
+                end
+            end
+            local okA, attrs = pcall(function()
+                return inst:GetAttributes()
+            end)
+            if okA and type(attrs) == "table" then
+                for _, v in pairs(attrs) do
+                    if type(v) == "string" then
+                        addFromString(v, owner, false)
+                    end
+                end
+            end
+            if capped then return false end
+            return true
+        end,
+    })
+    -- Asset ids referenced inside dumped script sources
+    local scriptItems = Scripts.state.items or {}
+    for i = 1, #scriptItems do
+        local it = scriptItems[i]
+        if it.source then
+            local owner = "script:" .. it.path
+            for id in string.gmatch(it.source, "rbxassetid://(%d+)") do
+                addId(id, owner)
+                if capped then break end
+            end
+        end
+        if i % 4 == 0 then task.wait() end
+        if capped then break end
+    end
+    local list = {}
+    for _, rec in pairs(assets) do list[#list + 1] = rec end
+    table.sort(list, function(a, b)
+        if a.count == b.count then
+            return (tonumber(a.id) or 0) < (tonumber(b.id) or 0)
+        end
+        return a.count > b.count
+    end)
+    local lines = {}
+    lines[#lines + 1] = "# Ultra Dumper asset ids"
+    lines[#lines + 1] = "# place " .. T.placeId() .. "  generated " .. T.timestamp()
+    lines[#lines + 1] = string.format("# unique %d  references %d%s", uniqueCount, totalRefs, capped and "  CAPPED at maxAssetRefs" or "")
+    lines[#lines + 1] = ""
+    local ids = {}
+    for _, rec in ipairs(list) do
+        ids[#ids + 1] = rec.id
+        lines[#lines + 1] = string.format("%s | refs=%d | owners: %s", rec.id, rec.count, table.concat(rec.owners, " ; "))
+    end
+    local ok, err = FS.writeFile(FS.placeFolder() .. "/assets.txt", table.concat(lines, "\n"))
+    if ok then
+        Dump.logLine(string.format("[assets] %d unique ids, %d refs, %.2fs -> %s/assets.txt", uniqueCount, totalRefs, os.clock() - t0, FS.placeFolder()))
+    else
+        Dump.logLine("[assets] write failed: " .. tostring(err))
+    end
+    table.sort(ids, function(a, b)
+        return (tonumber(a) or 0) < (tonumber(b) or 0)
+    end)
+    FS.writeFile(FS.placeFolder() .. "/asset_ids.txt", table.concat(ids, "\n"))
+    return ok, err, uniqueCount, totalRefs
+end
+
+-- ---------------------------------------------------------------- report
+
+function Dump.reportInternal()
+    FS.ensureFolder(FS.placeFolder())
+    local t0 = os.clock()
+    local lines = {}
+    local function add(s) lines[#lines + 1] = tostring(s) end
+    add("Ultra Dumper v" .. SCRIPT_VERSION .. " report")
+    add("place " .. T.placeId() .. "  generated " .. T.timestamp())
+    add("executor " .. T.executorName())
+    add("")
+    local snap = Scan.state.snapshot or Scan.snapshot({ force = false })
+    add("== snapshot ==")
+    add(Scan.summaryText(snap))
+    local classCounts = {}
+    local nodes = snap.nodes or {}
+    for i = 1, #nodes do
+        local c = T.className(nodes[i])
+        classCounts[c] = (classCounts[c] or 0) + 1
+        if i % 20000 == 0 then task.wait() end
+    end
+    local classList = {}
+    for c, n in pairs(classCounts) do classList[#classList + 1] = { c, n } end
+    table.sort(classList, function(a, b)
+        if a[2] == b[2] then return a[1] < b[1] end
+        return a[2] > b[2]
+    end)
+    add("")
+    add("== top classes ==")
+    for i = 1, math.min(#classList, 40) do
+        add(string.format("%-32s %d", classList[i][1], classList[i][2]))
+    end
+
+    add("")
+    add("== scripts ==")
+    local withSrc, withoutSrc, cachedBytes = Scripts.counts()
+    add(string.format("scanned=%s  total=%d  with source=%d  failed=%d  duplicate=%d  bytecode=%d  cached=%d bytes",
+        tostring(Scripts.state.scanned), #(Scripts.state.items or {}), withSrc, withoutSrc,
+        Scripts.state.duplicates or 0, Scripts.state.bytecodeCount or 0, cachedBytes))
+    local methods = {}
+    for m, n in pairs(Scripts.state.methodCounts or {}) do methods[#methods + 1] = { m, n } end
+    table.sort(methods, function(a, b) return a[2] > b[2] end)
+    if #methods > 0 then
+        local parts = {}
+        for _, e in ipairs(methods) do parts[#parts + 1] = e[1] .. "=" .. e[2] end
+        add("methods: " .. table.concat(parts, ", "))
+    end
+    local big = {}
+    for _, it in ipairs(Scripts.state.items or {}) do
+        if it.source then big[#big + 1] = it end
+    end
+    table.sort(big, function(a, b) return (a.bytes or 0) > (b.bytes or 0) end)
+    add("largest scripts:")
+    for i = 1, math.min(#big, 15) do
+        add(string.format("  %8d  %s  [%s]", big[i].bytes or 0, big[i].path, tostring(big[i].method or "?")))
+    end
+
+    add("")
+    add("== remotes ==")
+    local remotes = Remotes.state.items or {}
+    local rClass = {}
+    local inbound = 0
+    for _, r in ipairs(remotes) do
+        rClass[r.class] = (rClass[r.class] or 0) + 1
+        if r.inbound then inbound = inbound + 1 end
+    end
+    add(string.format("remotes=%d  with live inbound connections=%d", #remotes, inbound))
+    local rNames = {}
+    for c, n in pairs(rClass) do rNames[#rNames + 1] = { c, n } end
+    table.sort(rNames, function(a, b) return a[2] > b[2] end)
+    for _, e in ipairs(rNames) do
+        add(string.format("  %-24s %d", e[1], e[2]))
+    end
+
+    add("")
+    add("== spy ==")
+    add(string.format("captured=%d  stored=%d  unique remotes spied=%d",
+        Spy.state.totalCaptured or 0, #(Spy.state.calls or {}), (function()
+            local n = 0
+            for _ in pairs(Spy.state.lastByRemote or {}) do n = n + 1 end
+            return n
+        end)()))
+
+    add("")
+    add("== outputs ==")
+    for _, name in ipairs({ "scripts/scripts_index.txt", "scripts/all_scripts.txt", "tree.txt", "properties.txt",
+        "assets.txt", "asset_ids.txt", "remotes.txt", "remotes.json", "spy_log.txt", "capabilities.txt" }) do
+        local path = FS.placeFolder() .. "/" .. name
+        local exists = FS.fileExists(path)
+        add(string.format("  %-32s %s", name, exists and "written" or "-"))
+    end
+    add(string.format("report generated in %.2fs", os.clock() - t0))
+    local reportText = table.concat(lines, "\n")
+    Dump.lastReport = reportText
+    local ok, err = FS.writeFile(FS.placeFolder() .. "/report.txt", reportText)
+    if ok then
+        Dump.logLine("[report] -> " .. FS.placeFolder() .. "/report.txt")
+    else
+        Dump.logLine("[report] write failed: " .. tostring(err))
+    end
+    return ok, err
 end
 
 function Dump.fullInternal()
@@ -1211,27 +2610,28 @@ function Dump.fullInternal()
     FS.ensureFolder(folder)
     Dump.logLine("=== FULL DUMP START " .. T.timestamp() .. " ===")
     Dump.logLine("place " .. T.placeId() .. "  executor " .. T.executorName() .. "  version " .. SCRIPT_VERSION)
-    local okS, errS = pcall(Scripts.dumpAllInternal)
-    if not okS then
-        Dump.logLine("[scripts] ERROR: " .. tostring(errS))
+    Dump.logLine(Scan.summaryText(Scan.snapshot({ force = true })))
+    local function phase(name, fn)
+        local t0 = os.clock()
+        local ok, err = pcall(fn)
+        if not ok then
+            Dump.logLine("[" .. name .. "] ERROR: " .. tostring(err))
+        else
+            Dump.logLine(string.format("[%s] %.2fs", name, os.clock() - t0))
+        end
+        return ok
     end
-    local okT, errT = pcall(Dump.treeInternal)
-    if not okT then
-        Dump.logLine("[tree] ERROR: " .. tostring(errT))
-    end
-    local okR, errR = pcall(Remotes.dumpInternal)
-    if not okR then
-        Dump.logLine("[remotes] ERROR: " .. tostring(errR))
-    end
-    local okP, errP = pcall(Spy.dumpLog)
-    if not okP then
-        Dump.logLine("[spy] ERROR: " .. tostring(errP))
-    end
-    local okC, errC = FS.writeFile(folder .. "/capabilities.txt", Cap.text())
-    if not okC then
-        Dump.logLine("[caps] write failed: " .. tostring(errC))
-    end
-    FS.writeFile(folder .. "/dump_log.txt", table.concat(Dump.fileLog, "\n"))
+    phase("scripts", Scripts.dumpAllInternal)
+    if not Scan.isCancelled() then phase("tree", Dump.treeInternal) end
+    if not Scan.isCancelled() then phase("properties", Dump.propertiesInternal) end
+    if not Scan.isCancelled() then phase("assets", Dump.assetsInternal) end
+    if not Scan.isCancelled() then phase("remotes", Remotes.dumpInternal) end
+    phase("spy", Spy.dumpLog)
+    phase("capabilities", function()
+        local okC, errC = FS.writeFile(folder .. "/capabilities.txt", Cap.text())
+        if not okC then error(tostring(errC)) end
+    end)
+    phase("report", Dump.reportInternal)
     Dump.logLine("=== FULL DUMP DONE " .. T.timestamp() .. " -> " .. folder .. "/ ===")
     FS.writeFile(folder .. "/dump_log.txt", table.concat(Dump.fileLog, "\n"))
 end
@@ -1997,7 +3397,7 @@ function Maker.generate()
     local code = Maker.buildScript(selected)
     Maker.state.generated = true
     Maker.state.generatedCode = code
-    Maker.state.preview = string.sub(code, 1, MAX_PREVIEW)
+    Maker.state.preview = string.sub(code, 1, Config.maxPreview)
     local saved, saveErr = false, nil
     if FS.canWrite() then
         FS.ensureFolder(FS.placeFolder())
@@ -2257,8 +3657,9 @@ function UI.textView(parent, position, size)
     local view = { frame = sf, box = box }
     function view.set(text)
         local s = tostring(text or "")
-        if #s > MAX_PREVIEW then
-            s = string.sub(s, 1, MAX_PREVIEW) .. "\n\n-- [[Ultra Dumper: preview truncated at " .. tostring(MAX_PREVIEW) .. " chars]]"
+        local cap = Config.maxPreview or 250000
+        if #s > cap then
+            s = string.sub(s, 1, cap) .. "\n\n-- [[Ultra Dumper: preview truncated at " .. tostring(cap) .. " chars]]"
         end
         box.Text = s
         sf.CanvasPosition = Vector2.new(0, 0)
@@ -2490,8 +3891,9 @@ function UI.build()
         bold = true,
         textSize = 18,
     })
-    UI.label(header, "v" .. SCRIPT_VERSION .. "  -  explorer  /  script dumper  /  remote spy  /  auto farm maker",
-        UDim2.new(0, 18, 0, 30), UDim2.new(0, 520, 0, 16), {
+    local capShort, capTotal = Cap.count()
+    UI.label(header, "v" .. SCRIPT_VERSION .. "  -  explorer  /  script dumper  /  remote spy  /  scanner  /  auto farm maker  -  caps " .. tostring(capShort) .. "/" .. tostring(capTotal),
+        UDim2.new(0, 18, 0, 30), UDim2.new(0, 700, 0, 16), {
             textSize = 11,
             color = THEME.muted,
         })
@@ -2539,6 +3941,7 @@ function UI.build()
     UI.addTabButton("Explorer", ">")
     UI.addTabButton("Scripts", "=")
     UI.addTabButton("Remotes", "<>")
+    UI.addTabButton("Scanner", "%")
     UI.addTabButton("Auto Maker", "*")
     UI.addTabButton("Dump", "v")
     UI.addTabButton("Settings", "#")
@@ -2669,6 +4072,7 @@ function UI.build()
         { "Explorer", Explorer.build },
         { "Scripts", Scripts.buildUI },
         { "Remotes", Remotes.buildUI },
+        { "Scanner", Scan.buildUI },
         { "Auto Maker", Maker.buildUI },
         { "Dump", Dump.buildUI },
         { "Settings", UI.buildSettings },
@@ -3014,7 +4418,7 @@ function Explorer.renderTree()
     local order = 0
     local truncated = false
     while #stack > 0 do
-        if order >= MAX_TREE_ROWS then
+        if order >= Config.maxTreeRows then
             truncated = true
             break
         end
@@ -3036,7 +4440,7 @@ function Explorer.renderTree()
     end
     if truncated then
         order = order + 1
-        UI.label(scroll, ">> truncated at " .. tostring(MAX_TREE_ROWS) .. " rows - use search to find deeper nodes", UDim2.new(0, 0, 0, 0), UDim2.new(1, 0, 0, 22), {
+        UI.label(scroll, ">> truncated at " .. tostring(Config.maxTreeRows) .. " rows - use search or raise maxTreeRows in Scanner", UDim2.new(0, 0, 0, 0), UDim2.new(1, 0, 0, 22), {
             textSize = 11,
             color = UI.THEME.warn,
             LayoutOrder = order,
@@ -3050,7 +4454,7 @@ function Explorer.renderSearchRows()
     UI.clearScroll(scroll)
     local results = Explorer.state.searchResults
     if #results == 0 then
-        UI.label(scroll, "No matches (name / class, capped at " .. tostring(MAX_SEARCH_ROWS) .. ").", UDim2.new(0, 0, 0, 0), UDim2.new(1, 0, 0, 24), {
+        UI.label(scroll, "No matches (name / class / attr:key=val / tag: / path:, capped at " .. tostring(Config.maxSearchRows) .. ").", UDim2.new(0, 0, 0, 0), UDim2.new(1, 0, 0, 24), {
             textSize = 12,
             color = UI.THEME.muted,
             LayoutOrder = 1,
@@ -3100,18 +4504,34 @@ function Explorer.reveal(inst)
     local chain = {}
     local node = inst
     local guard = 0
+    local root = nil
     while node and guard < 2000 do
         chain[#chain + 1] = node
         local ok, parent = pcall(function()
             return node.Parent
         end)
         if not ok then break end
-        if parent == nil then break end
+        if parent == nil then
+            root = node
+            break
+        end
         node = parent
         guard = guard + 1
     end
     for i = 1, #chain do
         expanded[chain[i]] = true
+    end
+    -- Detached nodes are not in the game tree; still select and inspect them.
+    if root and root ~= game and not Scan.underGame(inst) then
+        Explorer.state.searchMode = false
+        Explorer.state.searchResults = {}
+        Explorer.state.searchToken = Explorer.state.searchToken + 1
+        if Explorer.state.searchBox then
+            Explorer.state.searchBox.Text = ""
+        end
+        Explorer.select(inst)
+        UI.setStatus("Detached instance: " .. T.fullName(inst))
+        return
     end
     Explorer.state.searchMode = false
     Explorer.state.searchResults = {}
@@ -3132,6 +4552,85 @@ function Explorer.refresh()
     UI.setStatus("Explorer refreshed")
 end
 
+-- Search grammar:
+--   plain text          -> name / class / path / tag contains
+--   name:<text>         -> instance name contains
+--   class:<text>        -> ClassName contains
+--   path:<text>         -> GetFullName contains
+--   tag:<text>          -> any CollectionService tag contains
+--   attr:<key>          -> attribute exists
+--   attr:<key>=<value>  -> attribute key matches and value contains
+--   det:                -> only detached (unparented) instances
+-- Detached instances come from getinstances/getnilinstances via Scan.walk.
+function Explorer.parseSearch(query)
+    local q = string.lower(tostring(query or ""))
+    local mode, needle = "any", q
+    local prefix, rest = string.match(q, "^(%a+):(.*)$")
+    if prefix then
+        if prefix == "name" or prefix == "class" or prefix == "path" or prefix == "tag"
+            or prefix == "attr" or prefix == "det" then
+            mode = prefix
+            needle = rest
+        end
+    end
+    local key, val = nil, nil
+    if mode == "attr" then
+        local k, v = string.match(needle, "^([^=]*)=(.*)$")
+        if k then
+            key = k
+            val = v
+        else
+            key = needle
+        end
+    end
+    return mode, needle, key, val
+end
+
+function Explorer.matchSearch(node, isDetached, mode, needle, attrKey, attrVal)
+    if mode == "det" then
+        return isDetached
+    end
+    if mode == "name" then
+        return string.find(string.lower(T.safeName(node)), needle, 1, true) ~= nil
+    end
+    if mode == "class" then
+        return string.find(string.lower(T.className(node)), needle, 1, true) ~= nil
+    end
+    if mode == "path" then
+        return string.find(string.lower(T.fullName(node)), needle, 1, true) ~= nil
+    end
+    if mode == "tag" then
+        local ok, tags = pcall(function() return node:GetTags() end)
+        if ok and type(tags) == "table" then
+            for _, tag in ipairs(tags) do
+                if string.find(string.lower(tostring(tag)), needle, 1, true) then return true end
+            end
+        end
+        return false
+    end
+    if mode == "attr" then
+        local ok, attrs = pcall(function() return node:GetAttributes() end)
+        if not ok or type(attrs) ~= "table" then return false end
+        for k, v in pairs(attrs) do
+            if string.find(string.lower(tostring(k)), attrKey or "", 1, true) then
+                if attrVal == nil or attrVal == "" then return true end
+                if string.find(string.lower(tostring(v)), attrVal, 1, true) then return true end
+            end
+        end
+        return false
+    end
+    if string.find(string.lower(T.safeName(node)), needle, 1, true) ~= nil then return true end
+    if string.find(string.lower(T.className(node)), needle, 1, true) ~= nil then return true end
+    if string.find(string.lower(T.fullName(node)), needle, 1, true) ~= nil then return true end
+    local ok, tags = pcall(function() return node:GetTags() end)
+    if ok and type(tags) == "table" then
+        for _, tag in ipairs(tags) do
+            if string.find(string.lower(tostring(tag)), needle, 1, true) then return true end
+        end
+    end
+    return false
+end
+
 function Explorer.search(query)
     query = tostring(query or "")
     Explorer.state.searchToken = Explorer.state.searchToken + 1
@@ -3143,7 +4642,7 @@ function Explorer.search(query)
         UI.setStatus("Explorer tree")
         return
     end
-    local needle = string.lower(query)
+    local mode, needle, attrKey, attrVal = Explorer.parseSearch(query)
     Explorer.state.searchMode = true
     Explorer.state.searchResults = {}
     Explorer.renderSearchRows()
@@ -3155,37 +4654,28 @@ function Explorer.search(query)
     UI.setStatus("Searching: " .. query)
     task.spawn(function()
         local results = {}
-        local stack = { game }
         local visited = 0
-        while #stack > 0 and #results < MAX_SEARCH_ROWS and visited < MAX_SCAN_VISITED do
-            if not ALIVE or Explorer.state.searchToken ~= token then return end
-            local node = table.remove(stack)
-            visited = visited + 1
-            if node ~= game then
-                local nameOk = string.find(string.lower(T.safeName(node)), needle, 1, true) ~= nil
-                local classOk = string.find(string.lower(T.className(node)), needle, 1, true) ~= nil
-                if nameOk or classOk then
+        local maxRows = Config.maxSearchRows
+        local stats = Scan.walk({
+            maxNodes = Config.maxVisited,
+            includeDetached = true,
+            onNode = function(node, depth, det)
+                if not ALIVE or Explorer.state.searchToken ~= token then return false end
+                visited = visited + 1
+                if #results < maxRows and Explorer.matchSearch(node, det, mode, needle, attrKey, attrVal) then
                     results[#results + 1] = node
                 end
-            end
-            local okKids, kids = pcall(function()
-                return node:GetChildren()
-            end)
-            if okKids and kids then
-                for i = #kids, 1, -1 do
-                    stack[#stack + 1] = kids[i]
-                end
-            end
-            if visited % 400 == 0 then
-                task.wait()
-            end
-        end
+                if #results >= maxRows then return false end
+                return true
+            end,
+        })
         if not ALIVE or Explorer.state.searchToken ~= token then return end
         Explorer.state.searchResults = results
         if Explorer.state.searchMode then
             Explorer.renderSearchRows()
         end
-        UI.setStatus(string.format("Search \"%s\": %d match(es) in %d instances", query, #results, visited))
+        UI.setStatus(string.format("Search \"%s\": %d match(es) in %d instances%s", query, #results, visited,
+            stats.cancelled and " (cancelled)" or (stats.capped and " (capped)" or "")))
     end)
 end
 
@@ -3232,7 +4722,7 @@ function Explorer.build(page)
         bold = true,
         textSize = 16,
     })
-    local searchBox = UI.textBox(page, "Search name / class - Enter", UDim2.new(0, 0, 0, 28), UDim2.fromOffset(248, 30), {
+    local searchBox = UI.textBox(page, "Search name / class / attr:key=val / tag: / det: - Enter", UDim2.new(0, 0, 0, 28), UDim2.fromOffset(248, 30), {
         onSubmit = function(text)
             Explorer.search(text)
         end,
@@ -3307,7 +4797,20 @@ Scripts.ui = {
 
 function Scripts.infoText()
     local withSrc, withoutSrc, bytes = Scripts.counts()
-    return string.format("%d scripts  |  %d with source  |  %d failed  |  %d cached bytes", #Scripts.state.items, withSrc, withoutSrc, bytes)
+    local methods = {}
+    for m, n in pairs(Scripts.state.methodCounts or {}) do
+        methods[#methods + 1] = m .. "=" .. tostring(n)
+    end
+    table.sort(methods)
+    local tail = ""
+    if Scripts.state.watchEnabled then
+        tail = string.format("  |  watch %ds +%d/-%d", Config.watchInterval,
+            Scripts.state.watchNew or 0, Scripts.state.watchRemoved or 0)
+    end
+    return string.format("%d scripts  |  %d source  |  %d failed  |  %d dup  |  %d bytecode  |  %d bytes  |  %s%s",
+        #Scripts.state.items, withSrc, withoutSrc, Scripts.state.duplicates or 0,
+        Scripts.state.bytecodeCount or 0, bytes,
+        #methods > 0 and table.concat(methods, ",") or "no extraction method", tail)
 end
 
 function Scripts.updateInfo()
@@ -3323,10 +4826,24 @@ function Scripts.showItem(index)
         Scripts.ui.preview.set("")
         return
     end
+    local meta = {
+        "-- path: " .. it.path,
+        "-- class: " .. tostring(it.class) .. (it.detached and "  [detached]" or ""),
+        "-- method: " .. tostring(it.method or "none") .. "  bytes: " .. tostring(it.bytes or 0)
+            .. (it.runContext and ("  context: " .. tostring(it.runContext)) or "")
+            .. (it.enabled ~= nil and ("  enabled: " .. tostring(it.enabled)) or ""),
+    }
+    if it.hash then meta[#meta + 1] = "-- hash: " .. tostring(it.hash) .. (it.duplicateOf and (" (duplicate of #" .. tostring(it.duplicateOf) .. ")") or "") end
+    if it.bytecode then meta[#meta + 1] = "-- bytecode: " .. tostring(it.bytecodeBytes) .. " bytes (saved next to source by Dump All / Save This Script)" end
+    if it.bytecodeError then meta[#meta + 1] = "-- bytecode: " .. tostring(it.bytecodeError) end
+    if it.requires and #it.requires > 0 then meta[#meta + 1] = "-- requires: " .. table.concat(it.requires, " ; ") end
+    if it.attempts and #it.attempts > 0 then meta[#meta + 1] = "-- attempts: " .. table.concat(it.attempts, "; ") end
     if it.source then
-        Scripts.ui.preview.set(it.source)
+        local header = table.concat(meta, "\n")
+        Scripts.ui.preview.set(header .. "\n\n" .. it.source)
     else
-        Scripts.ui.preview.set("-- no source extracted\n-- path: " .. it.path .. "\n-- class: " .. tostring(it.class) .. "\n-- reason: " .. tostring(it.error or "unknown"))
+        meta[#meta + 1] = "-- reason: " .. tostring(it.error or "unknown")
+        Scripts.ui.preview.set("-- no source extracted\n" .. table.concat(meta, "\n"))
     end
 end
 
@@ -3421,15 +4938,21 @@ function Scripts.scanUI()
             end
         end)
         if not ALIVE then return end
+        Scripts.refreshList()
         if ok then
             Scripts.ui.selectedIndex = nil
-            Scripts.refreshList()
             if Scripts.ui.preview then Scripts.ui.preview.set("") end
-            UI.setStatus(string.format("Script scan done: %d scripts, %d bytes cached (visited %d)", #Scripts.state.items, Scripts.state.totalBytes, Scripts.state.visited))
+            UI.setStatus(string.format("Script scan done: %d scripts (%d dup, %d bytecode), %d bytes cached, visited %d in %.2fs",
+                #Scripts.state.items, Scripts.state.duplicates or 0, Scripts.state.bytecodeCount or 0,
+                Scripts.state.totalBytes, Scripts.state.visited, Scripts.state.elapsed or 0))
             UI.notify("Script scan done", #Scripts.state.items .. " script containers found", "ok")
         else
-            UI.setStatus("Script scan failed: " .. tostring(resOrErr))
-            UI.notify("Script scan failed", tostring(resOrErr), "error")
+            UI.setStatus("Script scan: " .. tostring(resOrErr))
+            if #Scripts.state.items > 0 then
+                UI.notify("Partial scan", tostring(resOrErr), "warn")
+            else
+                UI.notify("Script scan failed", tostring(resOrErr), "error")
+            end
         end
     end)
 end
@@ -3463,6 +4986,13 @@ function Scripts.buildUI(page)
         bg = Color3.fromRGB(36, 96, 76),
         onClick = function()
             Scripts.dumpAllUI()
+        end,
+    })
+    UI.button(page, "Stop", UDim2.new(0, 460, 0, 28), UDim2.fromOffset(56, 30), {
+        bg = Color3.fromRGB(110, 44, 52),
+        onClick = function()
+            Scan.cancel()
+            UI.setStatus("Cancelling scan...")
         end,
     })
     UI.textBox(page, "Filter scripts - Enter", UDim2.new(0, 234, 0, 28), UDim2.fromOffset(220, 30), {
@@ -3517,7 +5047,7 @@ function Scripts.buildUI(page)
     })
     local preview = UI.textView(page, UDim2.new(0, 328, 0, 118), UDim2.new(0, 390, 0, 362))
     Scripts.ui.preview = preview
-    preview.set("-- Select a script on the left to preview its source.\n-- Dump All writes:\n--   " .. FS.scriptsFolder() .. "/<NNN>_<path>.lua\n--   " .. FS.scriptsFolder() .. "/scripts_index.txt\n--   " .. FS.scriptsFolder() .. "/all_scripts.txt")
+    preview.set("-- Select a script on the left to preview its source.\n-- Scan reads .Source, then getscriptbytecode, then decompile(script),\n-- then decompile(bytecode). Dump All writes:\n--   " .. FS.scriptsFolder() .. "/<NNN>_<path>.lua\n--   " .. FS.bytecodeFolder() .. "/<NNN>_<path>.luac  (storeBytecode)\n--   " .. FS.scriptsFolder() .. "/scripts_index.txt\n--   " .. FS.scriptsFolder() .. "/all_scripts.txt\n-- Detached (unparented) scripts are included and marked (detached).")
 
     Scripts.refreshList()
     UI.pageHooks["Scripts"] = function()
@@ -3546,7 +5076,10 @@ Remotes.ui = {
 function Remotes.updateCount()
     if not Remotes.ui.countLabel then return end
     local total = Remotes.ui.items and #Remotes.ui.items or 0
-    Remotes.ui.countLabel.Text = string.format("%d remotes | %d calls", total, #Spy.state.calls)
+    local spied = 0
+    for _ in pairs(Spy.state.lastByRemote or {}) do spied = spied + 1 end
+    Remotes.ui.countLabel.Text = string.format("%d remotes | %d spied | %d calls (%d total)",
+        total, spied, #Spy.state.calls, Spy.state.totalCaptured or 0)
 end
 
 function Remotes.refreshSpyButton()
@@ -3579,7 +5112,11 @@ function Remotes.makeRemoteRow(scroll, order, item, selected)
         textSize = 11,
         truncate = Enum.TextTruncate.AtEnd,
     })
-    UI.label(row, item.class .. (last and ("  |  " .. last.method) or ""), UDim2.new(0, 8, 0, 15), UDim2.new(1, -64, 0, 13), {
+    local sub = item.class
+    if item.detached then sub = sub .. "  [detached]" end
+    if item.inbound then sub = sub .. "  in:" .. tostring(item.inbound) end
+    if last then sub = sub .. "  |  " .. last.method .. " x" .. tostring(last.count or 1) end
+    UI.label(row, sub, UDim2.new(0, 8, 0, 15), UDim2.new(1, -64, 0, 13), {
         textSize = 10,
         color = last and UI.THEME.good or UI.THEME.muted,
         truncate = Enum.TextTruncate.AtEnd,
@@ -3707,7 +5244,11 @@ function Remotes.renderSpy()
             textSize = 11,
             truncate = Enum.TextTruncate.AtEnd,
         })
-        UI.label(row, "(" .. (c.argsCode ~= "" and c.argsCode or "") .. ")" .. (c.complete and "" or "  [truncated]"), UDim2.new(0, 8, 0, 16), UDim2.new(1, -16, 0, 16), {
+        local line2 = "(" .. (c.argsCode ~= "" and c.argsCode or "") .. ")" .. (c.complete and "" or "  [truncated]")
+        if c.returnsCode and c.returnsCode ~= "" then
+            line2 = line2 .. "  ->  (" .. c.returnsCode .. ")" .. (c.returnsComplete and "" or " [truncated]")
+        end
+        UI.label(row, line2, UDim2.new(0, 8, 0, 16), UDim2.new(1, -16, 0, 16), {
             textSize = 10,
             color = UI.THEME.muted,
             mono = true,
@@ -4132,6 +5673,260 @@ function Maker.buildUI(page)
     end
 end
 
+-- ---------------------------------------------------------------- scanner tab UI
+
+Scan.defaults = {}
+for k, v in pairs(Config.BOUNDS) do
+    if type(Config[k]) ~= "table" then
+        Scan.defaults[k] = Config[k]
+    end
+end
+
+Scan.ui = {
+    fields = {},
+    info = nil,
+    watchBtn = nil,
+    toggles = {},
+}
+
+Scan.FIELD_ORDER = {
+    "maxVisited", "maxDepth", "detachedLimit", "snapshotTtl",
+    "maxScriptBytes", "maxScriptCache", "maxAllScriptsBytes", "maxBytecodeBytes",
+    "maxTreeNodes", "maxTreeText", "maxPropertyRows", "maxPropertyText",
+    "maxAssetRefs", "maxSpyCalls", "maxArgsString", "maxTableItems",
+    "maxArgsDepth", "maxPreview", "maxTreeRows", "maxSearchRows", "watchInterval",
+}
+
+Scan.BOOL_ORDER = { "fastScan", "includeDetached", "storeBytecode" }
+
+function Scan.formatBytes(n)
+    n = tonumber(n) or 0
+    if n >= 1024 * 1024 then return string.format("%.1f MiB", n / (1024 * 1024)) end
+    if n >= 1024 then return string.format("%.1f KiB", n / 1024) end
+    return tostring(n) .. " B"
+end
+
+function Scan.updateInfo()
+    local lbl = Scan.ui and Scan.ui.info
+    if not lbl then return end
+    local snap = Scan.state.snapshot
+    local snapText = snap and Scan.summaryText(snap) or "no snapshot cached"
+    local items = #(Scripts.state.items or {})
+    local watchText = Scripts.state.watchEnabled
+        and string.format("watch ON every %ds (+%d/-%d)", Config.watchInterval,
+            Scripts.state.watchNew or 0, Scripts.state.watchRemoved or 0)
+        or "watch OFF"
+    lbl.Text = string.format("snapshot: %s\nscripts: %d scanned  |  %s  |  visited %d  |  %.2fs\nremotes: %d  |  spy captured %d  |  %s",
+        snapText, items, Scripts.state.scanned and Scripts.infoText() or "not scanned",
+        Scripts.state.visited or 0, Scripts.state.elapsed or 0,
+        #(Remotes.state.items or {}), Spy.state.totalCaptured or 0, watchText)
+end
+
+function Scan.syncFields()
+    if not Scan.ui then return end
+    for key, box in pairs(Scan.ui.fields or {}) do
+        box.Text = tostring(Config[key])
+    end
+    for key, btn in pairs(Scan.ui.toggles or {}) do
+        local on = Config[key] == true
+        btn.Text = key .. ": " .. (on and "ON" or "OFF")
+        btn.BackgroundColor3 = on and Color3.fromRGB(36, 110, 82) or UI.THEME.panel2
+    end
+    if Scan.ui.watchBtn then
+        local on = Scripts.state.watchEnabled
+        Scan.ui.watchBtn.Text = on and "Watch: ON" or "Watch: OFF"
+        Scan.ui.watchBtn.BackgroundColor3 = on and Color3.fromRGB(36, 110, 82) or UI.THEME.panel2
+    end
+end
+
+function Scan.refreshUI()
+    Scan.syncFields()
+    Scan.updateInfo()
+end
+
+function Scan.commitField(key, text)
+    local ok = Config.set(key, text)
+    local box = Scan.ui and Scan.ui.fields and Scan.ui.fields[key]
+    if box then
+        box.Text = tostring(Config[key])
+    end
+    if not ok then
+        UI.notify("Bad value", key .. " expects a number within bounds", "warn")
+    end
+    Scan.updateInfo()
+    return ok
+end
+
+function Scan.runAllUI()
+    if Scripts.state.scanning then
+        UI.notify("Scan running", "Wait for the current scan or press Stop", "info")
+        return
+    end
+    task.spawn(function()
+        Scan.resetCancel()
+        UI.setStatus("Scanner: full snapshot + script + remote scan...")
+        Scan.state.running = true
+        local okS, resS = Scripts.scan(function(count, path)
+            if count % 5 == 0 then
+                UI.setStatus(string.format("Scanner: %d scripts (%s)", count, T.shortText(path, 48)))
+            end
+        end)
+        if not ALIVE then return end
+        local remotes = {}
+        if not Scan.isCancelled() then
+            local okR, resR = pcall(Remotes.scan, { force = false })
+            if okR and type(resR) == "table" then remotes = resR end
+        end
+        Scan.state.running = false
+        if Scripts.ui and Scripts.ui.list then
+            pcall(Scripts.refreshList)
+        end
+        if Remotes.ui and Remotes.ui.list then
+            Remotes.ui.items = remotes
+            pcall(Remotes.refreshList)
+        end
+        Scan.updateInfo()
+        local snap = Scan.state.snapshot
+        local msg = string.format("%s | %d scripts | %d remotes",
+            snap and Scan.summaryText(snap) or "no snapshot", #Scripts.state.items, #remotes)
+        Dump.logLine("[scanner] " .. msg)
+        if okS then
+            UI.setStatus("Scan complete: " .. msg)
+            UI.notify("Scan complete", #Scripts.state.items .. " scripts, " .. #remotes .. " remotes", "ok")
+        else
+            UI.setStatus("Scan: " .. tostring(resS))
+            UI.notify("Scan ended", tostring(resS), #Scripts.state.items > 0 and "warn" or "error")
+        end
+    end)
+end
+
+function Scan.buildUI(page)
+    UI.label(page, "Scanner", UDim2.new(0, 0, 0, 0), UDim2.new(0, 200, 0, 22), {
+        bold = true,
+        textSize = 16,
+    })
+    local rowY = 28
+    UI.button(page, "Run Full Scan", UDim2.new(0, 0, 0, rowY), UDim2.fromOffset(110, 30), {
+        bold = true,
+        bg = Color3.fromRGB(36, 58, 92),
+        onClick = function() Scan.runAllUI() end,
+    })
+    UI.button(page, "Stop", UDim2.new(0, 116, 0, rowY), UDim2.fromOffset(56, 30), {
+        bg = Color3.fromRGB(110, 44, 52),
+        onClick = function()
+            Scan.cancel()
+            UI.setStatus("Cancel requested")
+        end,
+    })
+    local watchBtn = UI.button(page, "Watch: OFF", UDim2.new(0, 178, 0, rowY), UDim2.fromOffset(102, 30), {
+        onClick = function()
+            if Scripts.state.watchEnabled then
+                Scripts.stopWatch()
+                UI.setStatus("Script watch stopped")
+            else
+                Scripts.startWatch(Config.watchInterval)
+                UI.setStatus("Script watch every " .. tostring(Config.watchInterval) .. "s")
+            end
+            Scan.syncFields()
+            Scan.updateInfo()
+        end,
+    })
+    Scan.ui.watchBtn = watchBtn
+    UI.button(page, "Save Config", UDim2.new(0, 286, 0, rowY), UDim2.fromOffset(92, 30), {
+        bg = Color3.fromRGB(36, 110, 82),
+        onClick = function()
+            local ok, err = Config.save()
+            if ok then
+                UI.notify("Config saved", Config.path(), "ok")
+                Dump.logLine("[config] saved -> " .. Config.path())
+            else
+                UI.notify("Config save failed", tostring(err), "error")
+            end
+        end,
+    })
+    UI.button(page, "Reload", UDim2.new(0, 384, 0, rowY), UDim2.fromOffset(70, 30), {
+        onClick = function()
+            local n = Config.load()
+            Scan.refreshUI()
+            UI.notify("Config reloaded", tostring(n) .. " values applied", n > 0 and "ok" or "warn")
+        end,
+    })
+    UI.button(page, "Defaults", UDim2.new(0, 460, 0, rowY), UDim2.fromOffset(78, 30), {
+        onClick = function()
+            Config.apply(Scan.defaults)
+            Scan.invalidate()
+            Scan.refreshUI()
+            UI.setStatus("Scanner config reset to defaults")
+        end,
+    })
+    UI.button(page, "Copy Config", UDim2.new(0, 544, 0, rowY), UDim2.fromOffset(92, 30), {
+        onClick = function()
+            T.copy(Config.text(), "scanner config")
+        end,
+    })
+
+    -- three columns: 21 numeric fields + 3 toggles
+    local keys = {}
+    for _, k in ipairs(Scan.FIELD_ORDER) do keys[#keys + 1] = k end
+    for _, k in ipairs(Scan.BOOL_ORDER) do keys[#keys + 1] = k end
+    local cols = 3
+    local colW = 240
+    local rowH = 30
+    local startY = 68
+    local infoTop = startY
+    for i, key in ipairs(keys) do
+        local col = (i - 1) % cols
+        local row = math.floor((i - 1) / cols)
+        local x = col * colW
+        local y = startY + row * rowH
+        if y + rowH > infoTop then infoTop = y + rowH end
+        if Config.BOUNDS[key][1] == "bool" then
+            local btn = UI.button(page, key .. ": OFF", UDim2.new(0, x + 4, 0, y + 3), UDim2.fromOffset(colW - 12, 24), {
+                textSize = 10,
+                textColor = UI.THEME.text,
+                onClick = function()
+                    Config.set(key, not Config[key])
+                    Scan.syncFields()
+                    Scan.updateInfo()
+                    if key ~= "storeBytecode" and key ~= "maxVisited" then
+                        Scan.invalidate()
+                    end
+                end,
+            })
+            Scan.ui.toggles[key] = btn
+        else
+            UI.label(page, key, UDim2.new(0, x + 2, 0, y + 3), UDim2.fromOffset(120, 24), {
+                textSize = 10,
+                color = UI.THEME.muted,
+                truncate = Enum.TextTruncate.AtEnd,
+            })
+            local box = UI.textBox(page, "", UDim2.new(0, x + 124, 0, y + 3), UDim2.fromOffset(110, 24), {
+                text = tostring(Config[key]),
+                mono = true,
+                textSize = 10,
+                onSubmit = function(text)
+                    Scan.commitField(key, text)
+                end,
+            })
+            Scan.ui.fields[key] = box
+        end
+    end
+
+    local info = UI.label(page, "", UDim2.new(0, 0, 0, infoTop + 8), UDim2.new(1, 0, 0, 86), {
+        textSize = 11,
+        color = UI.THEME.muted,
+        wrap = true,
+        valign = Enum.TextYAlignment.Top,
+    })
+    Scan.ui.info = info
+    Scan.syncFields()
+    Scan.updateInfo()
+
+    UI.pageHooks["Scanner"] = function()
+        Scan.updateInfo()
+    end
+end
+
 -- ---------------------------------------------------------------- dump tab UI
 
 Dump.ui = {
@@ -4213,15 +6008,73 @@ function Dump.buildUI(page)
         end,
     })
 
+    -- row 2: extended dumps
+    UI.button(page, "Dump Properties", UDim2.new(0, 0, 0, 64), UDim2.fromOffset(118, 30), {
+        bg = Color3.fromRGB(36, 58, 92),
+        onClick = function()
+            if not Dump.requireWrite("Properties dump") then return end
+            task.spawn(function()
+                local ok = Dump.runExclusive("Properties dump", Dump.propertiesInternal)
+                if ok and ALIVE then
+                    UI.setStatus("Properties dump done -> " .. FS.placeFolder() .. "/properties.txt")
+                    UI.notify("Properties dump done", FS.placeFolder() .. "/properties.txt", "ok")
+                end
+            end)
+        end,
+    })
+    UI.button(page, "Dump Assets", UDim2.new(0, 126, 0, 64), UDim2.fromOffset(100, 30), {
+        bg = Color3.fromRGB(36, 58, 92),
+        onClick = function()
+            if not Dump.requireWrite("Assets dump") then return end
+            task.spawn(function()
+                local ok = Dump.runExclusive("Assets dump", Dump.assetsInternal)
+                if ok and ALIVE then
+                    UI.setStatus("Assets dump done -> " .. FS.placeFolder() .. "/assets.txt")
+                    UI.notify("Assets dump done", FS.placeFolder() .. "/assets.txt", "ok")
+                end
+            end)
+        end,
+    })
+    UI.button(page, "Report", UDim2.new(0, 234, 0, 64), UDim2.fromOffset(70, 30), {
+        onClick = function()
+            if not Dump.requireWrite("Report") then return end
+            task.spawn(function()
+                local ok = Dump.runExclusive("Report", Dump.reportInternal)
+                if ok and ALIVE then
+                    UI.setStatus("Report done -> " .. FS.placeFolder() .. "/report.txt")
+                    UI.notify("Report done", FS.placeFolder() .. "/report.txt", "ok")
+                end
+            end)
+        end,
+    })
+    UI.button(page, "Stop Dump", UDim2.new(0, 312, 0, 64), UDim2.fromOffset(84, 30), {
+        bg = Color3.fromRGB(110, 44, 52),
+        onClick = function()
+            Scan.cancel()
+            UI.setStatus("Cancel requested for running dump/scan")
+        end,
+    })
+    UI.button(page, "Copy Log", UDim2.new(0, 404, 0, 64), UDim2.fromOffset(78, 30), {
+        onClick = function()
+            T.copy(table.concat(Dump.fileLog, "\n"), #Dump.fileLog .. " log lines copied")
+        end,
+    })
+    UI.button(page, "Copy Report", UDim2.new(0, 490, 0, 64), UDim2.fromOffset(96, 30), {
+        onClick = function()
+            T.copy((Dump.lastReport or ""), "last report")
+        end,
+    })
+
     local folderNote = "Output: " .. FS.placeFolder() .. "/   |   writefile: " .. (Cap.has("writefile") and "yes" or "no")
         .. "   |   decompile: " .. (Cap.has("decompile") and "yes" or "no")
-    UI.label(page, folderNote, UDim2.new(0, 0, 0, 66), UDim2.new(1, 0, 0, 16), {
+        .. "   |   bytecode: " .. (Cap.has("getscriptbytecode") and "yes" or "no")
+    UI.label(page, folderNote, UDim2.new(0, 0, 0, 100), UDim2.new(1, 0, 0, 16), {
         textSize = 11,
         color = UI.THEME.muted,
         truncate = Enum.TextTruncate.AtEnd,
     })
 
-    local view = UI.textView(page, UDim2.new(0, 0, 0, 90), UDim2.new(1, 0, 1, -90))
+    local view = UI.textView(page, UDim2.new(0, 0, 0, 124), UDim2.new(1, 0, 1, -124))
     Dump.ui.logView = view
     UI.logBox = view.box
     UI.logLines = {}
@@ -4263,22 +6116,26 @@ function UI.buildSettings(page)
         color = UI.THEME.accent,
     })
     UI.label(page,
-        "Root: " .. OUTPUT_ROOT .. "/" .. T.placeId() .. "/\n"
+        "Root: " .. OUTPUT_ROOT .. "/" .. T.placeId() .. "/   config: " .. Config.path() .. "\n"
         .. "  scripts/<NNN>_<path>.lua + scripts_index.txt + all_scripts.txt\n"
-        .. "  tree.txt  (structure + attributes JSON + tags)\n"
-        .. "  remotes.txt  (remote inventory + last spied call)\n"
-        .. "  spy_log.txt  (captured remote calls as runnable snippets)\n"
+        .. "  bytecode/<NNN>_<path>.luac  (when storeBytecode + getscriptbytecode)\n"
+        .. "  tree.txt  (structure + attrs + tags + value/asset/text fields + detached)\n"
+        .. "  properties.txt  (TSV path/class/property/value + @attr + @tags)\n"
+        .. "  assets.txt + asset_ids.txt  (unique asset ids, ref counts, owners)\n"
+        .. "  remotes.txt + remotes.json  (inventory + attrs/tags + inbound + last spy)\n"
+        .. "  spy_log.txt  (captured remote calls + invoke returns as runnable snippets)\n"
+        .. "  report.txt  (snapshot/class/script/remote/spy summary)\n"
         .. "  autofarm_generated.lua  (Auto Maker output)\n"
         .. "  capabilities.txt + dump_log.txt\n"
         .. "writefile: " .. (Cap.has("writefile") and "available" or "missing - clipboard fallback only"),
-        UDim2.new(0, 0, 0, 198), UDim2.new(0, 330, 0, 112), {
+        UDim2.new(0, 0, 0, 198), UDim2.new(0, 330, 0, 148), {
             textSize = 11,
             color = UI.THEME.muted,
             wrap = true,
             valign = Enum.TextYAlignment.Top,
         })
 
-    UI.label(page, "About", UDim2.new(0, 0, 0, 312), UDim2.new(0, 330, 0, 16), {
+    UI.label(page, "About", UDim2.new(0, 0, 0, 352), UDim2.new(0, 330, 0, 16), {
         bold = true,
         textSize = 11,
         color = UI.THEME.accent,
@@ -4287,25 +6144,29 @@ function UI.buildSettings(page)
     pcall(function()
         jobId = tostring(game.JobId)
     end)
+    local capsOk, capsTotal = Cap.count()
     UI.label(page,
         "Ultra Dumper v" .. SCRIPT_VERSION .. " - single file, no HTTP dependencies.\n"
         .. "Executor: " .. T.executorName() .. "\n"
         .. "PlaceId: " .. T.placeId() .. "   JobId: " .. T.shortText(jobId, 18) .. "\n"
         .. "Decompiler: " .. (Cap.has("decompile") and "decompile()" or "none, .Source only")
-        .. "   Bytecode: " .. (Cap.has("getscriptbytecode") and "yes" or "no"),
-        UDim2.new(0, 0, 0, 332), UDim2.new(0, 330, 0, 86), {
+        .. "   Bytecode: " .. (Cap.has("getscriptbytecode") and "yes" or "no") .. "\n"
+        .. "Scan engine: " .. (Config.fastScan and "fast GetDescendants + cache" or "yielded DFS")
+        .. "  |  detached scan: " .. (Config.includeDetached and "on" or "off")
+        .. "  |  caps " .. tostring(capsOk) .. "/" .. tostring(capsTotal),
+        UDim2.new(0, 0, 0, 372), UDim2.new(0, 330, 0, 74), {
             textSize = 11,
             color = UI.THEME.muted,
             wrap = true,
             valign = Enum.TextYAlignment.Top,
         })
 
-    UI.button(page, "Hide Window", UDim2.new(0, 0, 0, 430), UDim2.fromOffset(150, 32), {
+    UI.button(page, "Hide Window", UDim2.new(0, 0, 0, 452), UDim2.fromOffset(150, 32), {
         onClick = function()
             UI.toggle(false)
         end,
     })
-    UI.button(page, "Destroy / Unload", UDim2.new(0, 158, 0, 430), UDim2.fromOffset(160, 32), {
+    UI.button(page, "Destroy / Unload", UDim2.new(0, 158, 0, 452), UDim2.fromOffset(160, 32), {
         bg = Color3.fromRGB(120, 40, 48),
         onClick = function()
             if UI.onClose then UI.onClose() end
@@ -4322,11 +6183,22 @@ end
 
 local API = {
     Version = SCRIPT_VERSION,
+    Config = Config,
+    Scan = Scan,
+    Scripts = Scripts,
+    Remotes = Remotes,
+    Spy = Spy,
+    Dump = Dump,
+    Maker = Maker,
+    Cap = Cap,
+    Explorer = Explorer,
 }
 
 local function destroy()
     if not ALIVE then return end
     ALIVE = false
+    pcall(Scan.cancel)
+    pcall(function() Scripts.state.watchEnabled = false end)
     pcall(Spy.stop)
     for _, conn in ipairs(UI.connections) do
         pcall(function()
@@ -4355,6 +6227,12 @@ local function destroy()
 end
 
 API.Destroy = destroy
+API.Open = function(tab)
+    if tab and UI.pages and UI.pages[tab] then
+        UI.toggle(true)
+        UI.showPage(tab)
+    end
+end
 
 if type(getgenv) == "function" then
     pcall(function()

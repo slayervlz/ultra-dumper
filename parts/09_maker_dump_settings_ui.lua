@@ -195,6 +195,260 @@ function Maker.buildUI(page)
     end
 end
 
+-- ---------------------------------------------------------------- scanner tab UI
+
+Scan.defaults = {}
+for k, v in pairs(Config.BOUNDS) do
+    if type(Config[k]) ~= "table" then
+        Scan.defaults[k] = Config[k]
+    end
+end
+
+Scan.ui = {
+    fields = {},
+    info = nil,
+    watchBtn = nil,
+    toggles = {},
+}
+
+Scan.FIELD_ORDER = {
+    "maxVisited", "maxDepth", "detachedLimit", "snapshotTtl",
+    "maxScriptBytes", "maxScriptCache", "maxAllScriptsBytes", "maxBytecodeBytes",
+    "maxTreeNodes", "maxTreeText", "maxPropertyRows", "maxPropertyText",
+    "maxAssetRefs", "maxSpyCalls", "maxArgsString", "maxTableItems",
+    "maxArgsDepth", "maxPreview", "maxTreeRows", "maxSearchRows", "watchInterval",
+}
+
+Scan.BOOL_ORDER = { "fastScan", "includeDetached", "storeBytecode" }
+
+function Scan.formatBytes(n)
+    n = tonumber(n) or 0
+    if n >= 1024 * 1024 then return string.format("%.1f MiB", n / (1024 * 1024)) end
+    if n >= 1024 then return string.format("%.1f KiB", n / 1024) end
+    return tostring(n) .. " B"
+end
+
+function Scan.updateInfo()
+    local lbl = Scan.ui and Scan.ui.info
+    if not lbl then return end
+    local snap = Scan.state.snapshot
+    local snapText = snap and Scan.summaryText(snap) or "no snapshot cached"
+    local items = #(Scripts.state.items or {})
+    local watchText = Scripts.state.watchEnabled
+        and string.format("watch ON every %ds (+%d/-%d)", Config.watchInterval,
+            Scripts.state.watchNew or 0, Scripts.state.watchRemoved or 0)
+        or "watch OFF"
+    lbl.Text = string.format("snapshot: %s\nscripts: %d scanned  |  %s  |  visited %d  |  %.2fs\nremotes: %d  |  spy captured %d  |  %s",
+        snapText, items, Scripts.state.scanned and Scripts.infoText() or "not scanned",
+        Scripts.state.visited or 0, Scripts.state.elapsed or 0,
+        #(Remotes.state.items or {}), Spy.state.totalCaptured or 0, watchText)
+end
+
+function Scan.syncFields()
+    if not Scan.ui then return end
+    for key, box in pairs(Scan.ui.fields or {}) do
+        box.Text = tostring(Config[key])
+    end
+    for key, btn in pairs(Scan.ui.toggles or {}) do
+        local on = Config[key] == true
+        btn.Text = key .. ": " .. (on and "ON" or "OFF")
+        btn.BackgroundColor3 = on and Color3.fromRGB(36, 110, 82) or UI.THEME.panel2
+    end
+    if Scan.ui.watchBtn then
+        local on = Scripts.state.watchEnabled
+        Scan.ui.watchBtn.Text = on and "Watch: ON" or "Watch: OFF"
+        Scan.ui.watchBtn.BackgroundColor3 = on and Color3.fromRGB(36, 110, 82) or UI.THEME.panel2
+    end
+end
+
+function Scan.refreshUI()
+    Scan.syncFields()
+    Scan.updateInfo()
+end
+
+function Scan.commitField(key, text)
+    local ok = Config.set(key, text)
+    local box = Scan.ui and Scan.ui.fields and Scan.ui.fields[key]
+    if box then
+        box.Text = tostring(Config[key])
+    end
+    if not ok then
+        UI.notify("Bad value", key .. " expects a number within bounds", "warn")
+    end
+    Scan.updateInfo()
+    return ok
+end
+
+function Scan.runAllUI()
+    if Scripts.state.scanning then
+        UI.notify("Scan running", "Wait for the current scan or press Stop", "info")
+        return
+    end
+    task.spawn(function()
+        Scan.resetCancel()
+        UI.setStatus("Scanner: full snapshot + script + remote scan...")
+        Scan.state.running = true
+        local okS, resS = Scripts.scan(function(count, path)
+            if count % 5 == 0 then
+                UI.setStatus(string.format("Scanner: %d scripts (%s)", count, T.shortText(path, 48)))
+            end
+        end)
+        if not ALIVE then return end
+        local remotes = {}
+        if not Scan.isCancelled() then
+            local okR, resR = pcall(Remotes.scan, { force = false })
+            if okR and type(resR) == "table" then remotes = resR end
+        end
+        Scan.state.running = false
+        if Scripts.ui and Scripts.ui.list then
+            pcall(Scripts.refreshList)
+        end
+        if Remotes.ui and Remotes.ui.list then
+            Remotes.ui.items = remotes
+            pcall(Remotes.refreshList)
+        end
+        Scan.updateInfo()
+        local snap = Scan.state.snapshot
+        local msg = string.format("%s | %d scripts | %d remotes",
+            snap and Scan.summaryText(snap) or "no snapshot", #Scripts.state.items, #remotes)
+        Dump.logLine("[scanner] " .. msg)
+        if okS then
+            UI.setStatus("Scan complete: " .. msg)
+            UI.notify("Scan complete", #Scripts.state.items .. " scripts, " .. #remotes .. " remotes", "ok")
+        else
+            UI.setStatus("Scan: " .. tostring(resS))
+            UI.notify("Scan ended", tostring(resS), #Scripts.state.items > 0 and "warn" or "error")
+        end
+    end)
+end
+
+function Scan.buildUI(page)
+    UI.label(page, "Scanner", UDim2.new(0, 0, 0, 0), UDim2.new(0, 200, 0, 22), {
+        bold = true,
+        textSize = 16,
+    })
+    local rowY = 28
+    UI.button(page, "Run Full Scan", UDim2.new(0, 0, 0, rowY), UDim2.fromOffset(110, 30), {
+        bold = true,
+        bg = Color3.fromRGB(36, 58, 92),
+        onClick = function() Scan.runAllUI() end,
+    })
+    UI.button(page, "Stop", UDim2.new(0, 116, 0, rowY), UDim2.fromOffset(56, 30), {
+        bg = Color3.fromRGB(110, 44, 52),
+        onClick = function()
+            Scan.cancel()
+            UI.setStatus("Cancel requested")
+        end,
+    })
+    local watchBtn = UI.button(page, "Watch: OFF", UDim2.new(0, 178, 0, rowY), UDim2.fromOffset(102, 30), {
+        onClick = function()
+            if Scripts.state.watchEnabled then
+                Scripts.stopWatch()
+                UI.setStatus("Script watch stopped")
+            else
+                Scripts.startWatch(Config.watchInterval)
+                UI.setStatus("Script watch every " .. tostring(Config.watchInterval) .. "s")
+            end
+            Scan.syncFields()
+            Scan.updateInfo()
+        end,
+    })
+    Scan.ui.watchBtn = watchBtn
+    UI.button(page, "Save Config", UDim2.new(0, 286, 0, rowY), UDim2.fromOffset(92, 30), {
+        bg = Color3.fromRGB(36, 110, 82),
+        onClick = function()
+            local ok, err = Config.save()
+            if ok then
+                UI.notify("Config saved", Config.path(), "ok")
+                Dump.logLine("[config] saved -> " .. Config.path())
+            else
+                UI.notify("Config save failed", tostring(err), "error")
+            end
+        end,
+    })
+    UI.button(page, "Reload", UDim2.new(0, 384, 0, rowY), UDim2.fromOffset(70, 30), {
+        onClick = function()
+            local n = Config.load()
+            Scan.refreshUI()
+            UI.notify("Config reloaded", tostring(n) .. " values applied", n > 0 and "ok" or "warn")
+        end,
+    })
+    UI.button(page, "Defaults", UDim2.new(0, 460, 0, rowY), UDim2.fromOffset(78, 30), {
+        onClick = function()
+            Config.apply(Scan.defaults)
+            Scan.invalidate()
+            Scan.refreshUI()
+            UI.setStatus("Scanner config reset to defaults")
+        end,
+    })
+    UI.button(page, "Copy Config", UDim2.new(0, 544, 0, rowY), UDim2.fromOffset(92, 30), {
+        onClick = function()
+            T.copy(Config.text(), "scanner config")
+        end,
+    })
+
+    -- three columns: 21 numeric fields + 3 toggles
+    local keys = {}
+    for _, k in ipairs(Scan.FIELD_ORDER) do keys[#keys + 1] = k end
+    for _, k in ipairs(Scan.BOOL_ORDER) do keys[#keys + 1] = k end
+    local cols = 3
+    local colW = 240
+    local rowH = 30
+    local startY = 68
+    local infoTop = startY
+    for i, key in ipairs(keys) do
+        local col = (i - 1) % cols
+        local row = math.floor((i - 1) / cols)
+        local x = col * colW
+        local y = startY + row * rowH
+        if y + rowH > infoTop then infoTop = y + rowH end
+        if Config.BOUNDS[key][1] == "bool" then
+            local btn = UI.button(page, key .. ": OFF", UDim2.new(0, x + 4, 0, y + 3), UDim2.fromOffset(colW - 12, 24), {
+                textSize = 10,
+                textColor = UI.THEME.text,
+                onClick = function()
+                    Config.set(key, not Config[key])
+                    Scan.syncFields()
+                    Scan.updateInfo()
+                    if key ~= "storeBytecode" and key ~= "maxVisited" then
+                        Scan.invalidate()
+                    end
+                end,
+            })
+            Scan.ui.toggles[key] = btn
+        else
+            UI.label(page, key, UDim2.new(0, x + 2, 0, y + 3), UDim2.fromOffset(120, 24), {
+                textSize = 10,
+                color = UI.THEME.muted,
+                truncate = Enum.TextTruncate.AtEnd,
+            })
+            local box = UI.textBox(page, "", UDim2.new(0, x + 124, 0, y + 3), UDim2.fromOffset(110, 24), {
+                text = tostring(Config[key]),
+                mono = true,
+                textSize = 10,
+                onSubmit = function(text)
+                    Scan.commitField(key, text)
+                end,
+            })
+            Scan.ui.fields[key] = box
+        end
+    end
+
+    local info = UI.label(page, "", UDim2.new(0, 0, 0, infoTop + 8), UDim2.new(1, 0, 0, 86), {
+        textSize = 11,
+        color = UI.THEME.muted,
+        wrap = true,
+        valign = Enum.TextYAlignment.Top,
+    })
+    Scan.ui.info = info
+    Scan.syncFields()
+    Scan.updateInfo()
+
+    UI.pageHooks["Scanner"] = function()
+        Scan.updateInfo()
+    end
+end
+
 -- ---------------------------------------------------------------- dump tab UI
 
 Dump.ui = {
@@ -276,15 +530,73 @@ function Dump.buildUI(page)
         end,
     })
 
+    -- row 2: extended dumps
+    UI.button(page, "Dump Properties", UDim2.new(0, 0, 0, 64), UDim2.fromOffset(118, 30), {
+        bg = Color3.fromRGB(36, 58, 92),
+        onClick = function()
+            if not Dump.requireWrite("Properties dump") then return end
+            task.spawn(function()
+                local ok = Dump.runExclusive("Properties dump", Dump.propertiesInternal)
+                if ok and ALIVE then
+                    UI.setStatus("Properties dump done -> " .. FS.placeFolder() .. "/properties.txt")
+                    UI.notify("Properties dump done", FS.placeFolder() .. "/properties.txt", "ok")
+                end
+            end)
+        end,
+    })
+    UI.button(page, "Dump Assets", UDim2.new(0, 126, 0, 64), UDim2.fromOffset(100, 30), {
+        bg = Color3.fromRGB(36, 58, 92),
+        onClick = function()
+            if not Dump.requireWrite("Assets dump") then return end
+            task.spawn(function()
+                local ok = Dump.runExclusive("Assets dump", Dump.assetsInternal)
+                if ok and ALIVE then
+                    UI.setStatus("Assets dump done -> " .. FS.placeFolder() .. "/assets.txt")
+                    UI.notify("Assets dump done", FS.placeFolder() .. "/assets.txt", "ok")
+                end
+            end)
+        end,
+    })
+    UI.button(page, "Report", UDim2.new(0, 234, 0, 64), UDim2.fromOffset(70, 30), {
+        onClick = function()
+            if not Dump.requireWrite("Report") then return end
+            task.spawn(function()
+                local ok = Dump.runExclusive("Report", Dump.reportInternal)
+                if ok and ALIVE then
+                    UI.setStatus("Report done -> " .. FS.placeFolder() .. "/report.txt")
+                    UI.notify("Report done", FS.placeFolder() .. "/report.txt", "ok")
+                end
+            end)
+        end,
+    })
+    UI.button(page, "Stop Dump", UDim2.new(0, 312, 0, 64), UDim2.fromOffset(84, 30), {
+        bg = Color3.fromRGB(110, 44, 52),
+        onClick = function()
+            Scan.cancel()
+            UI.setStatus("Cancel requested for running dump/scan")
+        end,
+    })
+    UI.button(page, "Copy Log", UDim2.new(0, 404, 0, 64), UDim2.fromOffset(78, 30), {
+        onClick = function()
+            T.copy(table.concat(Dump.fileLog, "\n"), #Dump.fileLog .. " log lines copied")
+        end,
+    })
+    UI.button(page, "Copy Report", UDim2.new(0, 490, 0, 64), UDim2.fromOffset(96, 30), {
+        onClick = function()
+            T.copy((Dump.lastReport or ""), "last report")
+        end,
+    })
+
     local folderNote = "Output: " .. FS.placeFolder() .. "/   |   writefile: " .. (Cap.has("writefile") and "yes" or "no")
         .. "   |   decompile: " .. (Cap.has("decompile") and "yes" or "no")
-    UI.label(page, folderNote, UDim2.new(0, 0, 0, 66), UDim2.new(1, 0, 0, 16), {
+        .. "   |   bytecode: " .. (Cap.has("getscriptbytecode") and "yes" or "no")
+    UI.label(page, folderNote, UDim2.new(0, 0, 0, 100), UDim2.new(1, 0, 0, 16), {
         textSize = 11,
         color = UI.THEME.muted,
         truncate = Enum.TextTruncate.AtEnd,
     })
 
-    local view = UI.textView(page, UDim2.new(0, 0, 0, 90), UDim2.new(1, 0, 1, -90))
+    local view = UI.textView(page, UDim2.new(0, 0, 0, 124), UDim2.new(1, 0, 1, -124))
     Dump.ui.logView = view
     UI.logBox = view.box
     UI.logLines = {}
@@ -326,22 +638,26 @@ function UI.buildSettings(page)
         color = UI.THEME.accent,
     })
     UI.label(page,
-        "Root: " .. OUTPUT_ROOT .. "/" .. T.placeId() .. "/\n"
+        "Root: " .. OUTPUT_ROOT .. "/" .. T.placeId() .. "/   config: " .. Config.path() .. "\n"
         .. "  scripts/<NNN>_<path>.lua + scripts_index.txt + all_scripts.txt\n"
-        .. "  tree.txt  (structure + attributes JSON + tags)\n"
-        .. "  remotes.txt  (remote inventory + last spied call)\n"
-        .. "  spy_log.txt  (captured remote calls as runnable snippets)\n"
+        .. "  bytecode/<NNN>_<path>.luac  (when storeBytecode + getscriptbytecode)\n"
+        .. "  tree.txt  (structure + attrs + tags + value/asset/text fields + detached)\n"
+        .. "  properties.txt  (TSV path/class/property/value + @attr + @tags)\n"
+        .. "  assets.txt + asset_ids.txt  (unique asset ids, ref counts, owners)\n"
+        .. "  remotes.txt + remotes.json  (inventory + attrs/tags + inbound + last spy)\n"
+        .. "  spy_log.txt  (captured remote calls + invoke returns as runnable snippets)\n"
+        .. "  report.txt  (snapshot/class/script/remote/spy summary)\n"
         .. "  autofarm_generated.lua  (Auto Maker output)\n"
         .. "  capabilities.txt + dump_log.txt\n"
         .. "writefile: " .. (Cap.has("writefile") and "available" or "missing - clipboard fallback only"),
-        UDim2.new(0, 0, 0, 198), UDim2.new(0, 330, 0, 112), {
+        UDim2.new(0, 0, 0, 198), UDim2.new(0, 330, 0, 148), {
             textSize = 11,
             color = UI.THEME.muted,
             wrap = true,
             valign = Enum.TextYAlignment.Top,
         })
 
-    UI.label(page, "About", UDim2.new(0, 0, 0, 312), UDim2.new(0, 330, 0, 16), {
+    UI.label(page, "About", UDim2.new(0, 0, 0, 352), UDim2.new(0, 330, 0, 16), {
         bold = true,
         textSize = 11,
         color = UI.THEME.accent,
@@ -350,25 +666,29 @@ function UI.buildSettings(page)
     pcall(function()
         jobId = tostring(game.JobId)
     end)
+    local capsOk, capsTotal = Cap.count()
     UI.label(page,
         "Ultra Dumper v" .. SCRIPT_VERSION .. " - single file, no HTTP dependencies.\n"
         .. "Executor: " .. T.executorName() .. "\n"
         .. "PlaceId: " .. T.placeId() .. "   JobId: " .. T.shortText(jobId, 18) .. "\n"
         .. "Decompiler: " .. (Cap.has("decompile") and "decompile()" or "none, .Source only")
-        .. "   Bytecode: " .. (Cap.has("getscriptbytecode") and "yes" or "no"),
-        UDim2.new(0, 0, 0, 332), UDim2.new(0, 330, 0, 86), {
+        .. "   Bytecode: " .. (Cap.has("getscriptbytecode") and "yes" or "no") .. "\n"
+        .. "Scan engine: " .. (Config.fastScan and "fast GetDescendants + cache" or "yielded DFS")
+        .. "  |  detached scan: " .. (Config.includeDetached and "on" or "off")
+        .. "  |  caps " .. tostring(capsOk) .. "/" .. tostring(capsTotal),
+        UDim2.new(0, 0, 0, 372), UDim2.new(0, 330, 0, 74), {
             textSize = 11,
             color = UI.THEME.muted,
             wrap = true,
             valign = Enum.TextYAlignment.Top,
         })
 
-    UI.button(page, "Hide Window", UDim2.new(0, 0, 0, 430), UDim2.fromOffset(150, 32), {
+    UI.button(page, "Hide Window", UDim2.new(0, 0, 0, 452), UDim2.fromOffset(150, 32), {
         onClick = function()
             UI.toggle(false)
         end,
     })
-    UI.button(page, "Destroy / Unload", UDim2.new(0, 158, 0, 430), UDim2.fromOffset(160, 32), {
+    UI.button(page, "Destroy / Unload", UDim2.new(0, 158, 0, 452), UDim2.fromOffset(160, 32), {
         bg = Color3.fromRGB(120, 40, 48),
         onClick = function()
             if UI.onClose then UI.onClose() end

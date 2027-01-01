@@ -759,7 +759,7 @@ function Maker.generate()
     local code = Maker.buildScript(selected)
     Maker.state.generated = true
     Maker.state.generatedCode = code
-    Maker.state.preview = string.sub(code, 1, MAX_PREVIEW)
+    Maker.state.preview = string.sub(code, 1, Config.maxPreview)
     local saved, saveErr = false, nil
     if FS.canWrite() then
         FS.ensureFolder(FS.placeFolder())

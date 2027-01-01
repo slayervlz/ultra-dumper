@@ -11,7 +11,20 @@ Scripts.ui = {
 
 function Scripts.infoText()
     local withSrc, withoutSrc, bytes = Scripts.counts()
-    return string.format("%d scripts  |  %d with source  |  %d failed  |  %d cached bytes", #Scripts.state.items, withSrc, withoutSrc, bytes)
+    local methods = {}
+    for m, n in pairs(Scripts.state.methodCounts or {}) do
+        methods[#methods + 1] = m .. "=" .. tostring(n)
+    end
+    table.sort(methods)
+    local tail = ""
+    if Scripts.state.watchEnabled then
+        tail = string.format("  |  watch %ds +%d/-%d", Config.watchInterval,
+            Scripts.state.watchNew or 0, Scripts.state.watchRemoved or 0)
+    end
+    return string.format("%d scripts  |  %d source  |  %d failed  |  %d dup  |  %d bytecode  |  %d bytes  |  %s%s",
+        #Scripts.state.items, withSrc, withoutSrc, Scripts.state.duplicates or 0,
+        Scripts.state.bytecodeCount or 0, bytes,
+        #methods > 0 and table.concat(methods, ",") or "no extraction method", tail)
 end
 
 function Scripts.updateInfo()
@@ -27,10 +40,24 @@ function Scripts.showItem(index)
         Scripts.ui.preview.set("")
         return
     end
+    local meta = {
+        "-- path: " .. it.path,
+        "-- class: " .. tostring(it.class) .. (it.detached and "  [detached]" or ""),
+        "-- method: " .. tostring(it.method or "none") .. "  bytes: " .. tostring(it.bytes or 0)
+            .. (it.runContext and ("  context: " .. tostring(it.runContext)) or "")
+            .. (it.enabled ~= nil and ("  enabled: " .. tostring(it.enabled)) or ""),
+    }
+    if it.hash then meta[#meta + 1] = "-- hash: " .. tostring(it.hash) .. (it.duplicateOf and (" (duplicate of #" .. tostring(it.duplicateOf) .. ")") or "") end
+    if it.bytecode then meta[#meta + 1] = "-- bytecode: " .. tostring(it.bytecodeBytes) .. " bytes (saved next to source by Dump All / Save This Script)" end
+    if it.bytecodeError then meta[#meta + 1] = "-- bytecode: " .. tostring(it.bytecodeError) end
+    if it.requires and #it.requires > 0 then meta[#meta + 1] = "-- requires: " .. table.concat(it.requires, " ; ") end
+    if it.attempts and #it.attempts > 0 then meta[#meta + 1] = "-- attempts: " .. table.concat(it.attempts, "; ") end
     if it.source then
-        Scripts.ui.preview.set(it.source)
+        local header = table.concat(meta, "\n")
+        Scripts.ui.preview.set(header .. "\n\n" .. it.source)
     else
-        Scripts.ui.preview.set("-- no source extracted\n-- path: " .. it.path .. "\n-- class: " .. tostring(it.class) .. "\n-- reason: " .. tostring(it.error or "unknown"))
+        meta[#meta + 1] = "-- reason: " .. tostring(it.error or "unknown")
+        Scripts.ui.preview.set("-- no source extracted\n" .. table.concat(meta, "\n"))
     end
 end
 
@@ -125,15 +152,21 @@ function Scripts.scanUI()
             end
         end)
         if not ALIVE then return end
+        Scripts.refreshList()
         if ok then
             Scripts.ui.selectedIndex = nil
-            Scripts.refreshList()
             if Scripts.ui.preview then Scripts.ui.preview.set("") end
-            UI.setStatus(string.format("Script scan done: %d scripts, %d bytes cached (visited %d)", #Scripts.state.items, Scripts.state.totalBytes, Scripts.state.visited))
+            UI.setStatus(string.format("Script scan done: %d scripts (%d dup, %d bytecode), %d bytes cached, visited %d in %.2fs",
+                #Scripts.state.items, Scripts.state.duplicates or 0, Scripts.state.bytecodeCount or 0,
+                Scripts.state.totalBytes, Scripts.state.visited, Scripts.state.elapsed or 0))
             UI.notify("Script scan done", #Scripts.state.items .. " script containers found", "ok")
         else
-            UI.setStatus("Script scan failed: " .. tostring(resOrErr))
-            UI.notify("Script scan failed", tostring(resOrErr), "error")
+            UI.setStatus("Script scan: " .. tostring(resOrErr))
+            if #Scripts.state.items > 0 then
+                UI.notify("Partial scan", tostring(resOrErr), "warn")
+            else
+                UI.notify("Script scan failed", tostring(resOrErr), "error")
+            end
         end
     end)
 end
@@ -167,6 +200,13 @@ function Scripts.buildUI(page)
         bg = Color3.fromRGB(36, 96, 76),
         onClick = function()
             Scripts.dumpAllUI()
+        end,
+    })
+    UI.button(page, "Stop", UDim2.new(0, 460, 0, 28), UDim2.fromOffset(56, 30), {
+        bg = Color3.fromRGB(110, 44, 52),
+        onClick = function()
+            Scan.cancel()
+            UI.setStatus("Cancelling scan...")
         end,
     })
     UI.textBox(page, "Filter scripts - Enter", UDim2.new(0, 234, 0, 28), UDim2.fromOffset(220, 30), {
@@ -221,7 +261,7 @@ function Scripts.buildUI(page)
     })
     local preview = UI.textView(page, UDim2.new(0, 328, 0, 118), UDim2.new(0, 390, 0, 362))
     Scripts.ui.preview = preview
-    preview.set("-- Select a script on the left to preview its source.\n-- Dump All writes:\n--   " .. FS.scriptsFolder() .. "/<NNN>_<path>.lua\n--   " .. FS.scriptsFolder() .. "/scripts_index.txt\n--   " .. FS.scriptsFolder() .. "/all_scripts.txt")
+    preview.set("-- Select a script on the left to preview its source.\n-- Scan reads .Source, then getscriptbytecode, then decompile(script),\n-- then decompile(bytecode). Dump All writes:\n--   " .. FS.scriptsFolder() .. "/<NNN>_<path>.lua\n--   " .. FS.bytecodeFolder() .. "/<NNN>_<path>.luac  (storeBytecode)\n--   " .. FS.scriptsFolder() .. "/scripts_index.txt\n--   " .. FS.scriptsFolder() .. "/all_scripts.txt\n-- Detached (unparented) scripts are included and marked (detached).")
 
     Scripts.refreshList()
     UI.pageHooks["Scripts"] = function()
@@ -250,7 +290,10 @@ Remotes.ui = {
 function Remotes.updateCount()
     if not Remotes.ui.countLabel then return end
     local total = Remotes.ui.items and #Remotes.ui.items or 0
-    Remotes.ui.countLabel.Text = string.format("%d remotes | %d calls", total, #Spy.state.calls)
+    local spied = 0
+    for _ in pairs(Spy.state.lastByRemote or {}) do spied = spied + 1 end
+    Remotes.ui.countLabel.Text = string.format("%d remotes | %d spied | %d calls (%d total)",
+        total, spied, #Spy.state.calls, Spy.state.totalCaptured or 0)
 end
 
 function Remotes.refreshSpyButton()
@@ -283,7 +326,11 @@ function Remotes.makeRemoteRow(scroll, order, item, selected)
         textSize = 11,
         truncate = Enum.TextTruncate.AtEnd,
     })
-    UI.label(row, item.class .. (last and ("  |  " .. last.method) or ""), UDim2.new(0, 8, 0, 15), UDim2.new(1, -64, 0, 13), {
+    local sub = item.class
+    if item.detached then sub = sub .. "  [detached]" end
+    if item.inbound then sub = sub .. "  in:" .. tostring(item.inbound) end
+    if last then sub = sub .. "  |  " .. last.method .. " x" .. tostring(last.count or 1) end
+    UI.label(row, sub, UDim2.new(0, 8, 0, 15), UDim2.new(1, -64, 0, 13), {
         textSize = 10,
         color = last and UI.THEME.good or UI.THEME.muted,
         truncate = Enum.TextTruncate.AtEnd,
@@ -411,7 +458,11 @@ function Remotes.renderSpy()
             textSize = 11,
             truncate = Enum.TextTruncate.AtEnd,
         })
-        UI.label(row, "(" .. (c.argsCode ~= "" and c.argsCode or "") .. ")" .. (c.complete and "" or "  [truncated]"), UDim2.new(0, 8, 0, 16), UDim2.new(1, -16, 0, 16), {
+        local line2 = "(" .. (c.argsCode ~= "" and c.argsCode or "") .. ")" .. (c.complete and "" or "  [truncated]")
+        if c.returnsCode and c.returnsCode ~= "" then
+            line2 = line2 .. "  ->  (" .. c.returnsCode .. ")" .. (c.returnsComplete and "" or " [truncated]")
+        end
+        UI.label(row, line2, UDim2.new(0, 8, 0, 16), UDim2.new(1, -16, 0, 16), {
             textSize = 10,
             color = UI.THEME.muted,
             mono = true,
