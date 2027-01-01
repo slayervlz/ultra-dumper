@@ -60,6 +60,7 @@ Re-running the script tears down the previous instance first through `getgenv().
 - Scans every `LuaSourceContainer` (`Script`, `LocalScript`, `ModuleScript`), including detached ones from `getinstances` / `getnilinstances`.
 - Source extraction chain: `.Source`, `getscriptbytecode(script)`, `decompile(script)`, `decompile(bytecode)`. Preview header lists every method attempted, hash, bytecode size, context, enabled state, and `require()` hints.
 - Duplicate content is hashed (sampled djb2) and marked `duplicate of #N` in the index.
+- Scripts over the `maxScriptCache` memory budget are marked **on-demand** (`not cached`), not failed: their metadata, hash, and bytecode are kept, and the source is re-extracted from the live instance when previewed, saved, or dumped. `Dump All` rescans game scripts first, then writes cache + on-demand sources.
 - Per-script preview, filter, copy source, save one script, or dump all scripts. `Stop` cancels the running scan and keeps partial results.
 - Saves `scripts/<NNN>_<path>.lua`, `scripts/scripts_index.txt`, `scripts/all_scripts.txt`, and `bytecode/<NNN>_<path>.luac` when bytecode is available and `storeBytecode` is on.
 - The Scripts scan uses the shared snapshot; `Scan.cancel()` / the Stop buttons stop it cleanly.

@@ -21,8 +21,9 @@ function Scripts.infoText()
         tail = string.format("  |  watch %ds +%d/-%d", Config.watchInterval,
             Scripts.state.watchNew or 0, Scripts.state.watchRemoved or 0)
     end
-    return string.format("%d scripts  |  %d source  |  %d failed  |  %d dup  |  %d bytecode  |  %d bytes  |  %s%s",
-        #Scripts.state.items, withSrc, withoutSrc, Scripts.state.duplicates or 0,
+    local skipped = Scripts.skippedCount and Scripts.skippedCount() or 0
+    return string.format("%d scripts  |  %d source (%d on-demand)  |  %d failed  |  %d dup  |  %d bytecode  |  %d bytes  |  %s%s",
+        #Scripts.state.items, withSrc, skipped, withoutSrc, Scripts.state.duplicates or 0,
         Scripts.state.bytecodeCount or 0, bytes,
         #methods > 0 and table.concat(methods, ",") or "no extraction method", tail)
 end
@@ -52,9 +53,11 @@ function Scripts.showItem(index)
     if it.bytecodeError then meta[#meta + 1] = "-- bytecode: " .. tostring(it.bytecodeError) end
     if it.requires and #it.requires > 0 then meta[#meta + 1] = "-- requires: " .. table.concat(it.requires, " ; ") end
     if it.attempts and #it.attempts > 0 then meta[#meta + 1] = "-- attempts: " .. table.concat(it.attempts, "; ") end
-    if it.source then
+    local src = Scripts.ensureSource(it)
+    if src then
         local header = table.concat(meta, "\n")
-        Scripts.ui.preview.set(header .. "\n\n" .. it.source)
+        local note = it.cacheSkipped and "-- source not cached (cache limit) - re-extracted on preview/dump/save\n" or ""
+        Scripts.ui.preview.set(header .. "\n" .. note .. "\n" .. src)
     else
         meta[#meta + 1] = "-- reason: " .. tostring(it.error or "unknown")
         Scripts.ui.preview.set("-- no source extracted\n" .. table.concat(meta, "\n"))
@@ -156,8 +159,9 @@ function Scripts.scanUI()
         if ok then
             Scripts.ui.selectedIndex = nil
             if Scripts.ui.preview then Scripts.ui.preview.set("") end
-            UI.setStatus(string.format("Script scan done: %d scripts (%d dup, %d bytecode), %d bytes cached, visited %d in %.2fs",
+            UI.setStatus(string.format("Script scan done: %d scripts (%d dup, %d bytecode, %d on-demand), %d bytes cached, visited %d in %.2fs",
                 #Scripts.state.items, Scripts.state.duplicates or 0, Scripts.state.bytecodeCount or 0,
+                Scripts.skippedCount and Scripts.skippedCount() or 0,
                 Scripts.state.totalBytes, Scripts.state.visited, Scripts.state.elapsed or 0))
             UI.notify("Script scan done", #Scripts.state.items .. " script containers found", "ok")
         else
@@ -179,8 +183,8 @@ function Scripts.dumpAllUI()
         if not ALIVE then return end
         if ok then
             Scripts.refreshList()
-            UI.setStatus("Scripts dumped -> " .. FS.scriptsFolder() .. "/")
-            UI.notify("Scripts dumped", FS.scriptsFolder() .. "/", "ok")
+            UI.setStatus(string.format("Scan + dump done: %d scripts -> %s/", #Scripts.state.items, FS.scriptsFolder()))
+            UI.notify("Scripts scanned + dumped", #Scripts.state.items .. " scripts -> " .. FS.scriptsFolder() .. "/", "ok")
         end
     end)
 end
@@ -261,7 +265,7 @@ function Scripts.buildUI(page)
     })
     local preview = UI.textView(page, UDim2.new(0, 328, 0, 118), UDim2.new(0, 390, 0, 362))
     Scripts.ui.preview = preview
-    preview.set("-- Select a script on the left to preview its source.\n-- Scan reads .Source, then getscriptbytecode, then decompile(script),\n-- then decompile(bytecode). Dump All writes:\n--   " .. FS.scriptsFolder() .. "/<NNN>_<path>.lua\n--   " .. FS.bytecodeFolder() .. "/<NNN>_<path>.luac  (storeBytecode)\n--   " .. FS.scriptsFolder() .. "/scripts_index.txt\n--   " .. FS.scriptsFolder() .. "/all_scripts.txt\n-- Detached (unparented) scripts are included and marked (detached).")
+    preview.set("-- Select a script on the left to preview its source.\n-- Scan reads .Source, then getscriptbytecode, then decompile(script),\n-- then decompile(bytecode). Dump All rescans game scripts first, then writes:\n--   " .. FS.scriptsFolder() .. "/<NNN>_<path>.lua\n--   " .. FS.bytecodeFolder() .. "/<NNN>_<path>.luac  (storeBytecode)\n--   " .. FS.scriptsFolder() .. "/scripts_index.txt\n--   " .. FS.scriptsFolder() .. "/all_scripts.txt\n-- Detached (unparented) scripts are included and marked (detached).")
 
     Scripts.refreshList()
     UI.pageHooks["Scripts"] = function()

@@ -1306,8 +1306,10 @@ function Scripts.scan(optsOrCb, maybeCb)
             if item.source then
                 local n = #item.source
                 if totalBytes + n > Config.maxScriptCache then
+                    -- Keep the metadata (method/hash/bytes/bytecode); source is
+                    -- re-extracted on demand by dump/save/preview instead of
+                    -- dropping the script or blowing the memory budget.
                     item.cacheSkipped = true
-                    item.error = "cache limit reached (" .. Config.maxScriptCache .. " bytes); raise maxScriptCache in Scanner tab"
                     item.source = nil
                 else
                     totalBytes = totalBytes + n
@@ -1334,11 +1336,12 @@ function Scripts.scan(optsOrCb, maybeCb)
         if it.method then
             methodCounts[it.method] = (methodCounts[it.method] or 0) + 1
         end
-        if it.hash and it.source then
+        if it.hash then
             local first = seenHash[it.hash]
             if not first then
                 seenHash[it.hash] = i
-            elseif items[first] and items[first].source == it.source then
+            elseif items[first] and items[first].bytes == it.bytes
+                and (it.source == nil or items[first].source == nil or items[first].source == it.source) then
                 it.duplicateOf = first
                 dups = dups + 1
             end
@@ -1359,13 +1362,18 @@ function Scripts.scan(optsOrCb, maybeCb)
     Scripts.state.lastScanAt = os.time()
     Scripts.state.cancelled = Scan.isCancelled()
     Scripts.state.elapsed = os.clock() - t0
-    local failedCount = 0
+    local failedCount, skippedCount = 0, 0
     for _, it in ipairs(items) do
-        if not it.source then failedCount = failedCount + 1 end
+        if it.cacheSkipped then
+            skippedCount = skippedCount + 1
+        elseif not it.source then
+            failedCount = failedCount + 1
+        end
     end
     Dump.logLine(string.format(
-        "[scripts] scan: %d containers, %d with source, %d failed, %d duplicate, %d bytecode, visited %d, %.2fs",
-        #items, #items - failedCount, failedCount, dups, bytecodeCount, visited, Scripts.state.elapsed))
+        "[scripts] scan: %d containers, %d with source (%d cached, %d on-demand), %d failed, %d duplicate, %d bytecode, visited %d, %.2fs",
+        #items, #items - failedCount, #items - failedCount - skippedCount, skippedCount,
+        failedCount, dups, bytecodeCount, visited, Scripts.state.elapsed))
     if Scripts.state.cancelled then
         return false, string.format("scan cancelled after %d scripts (partial results kept)", #items)
     end
@@ -1378,11 +1386,40 @@ function Scripts.counts()
         if it.source then
             withSrc = withSrc + 1
             bytes = bytes + (it.bytes or #it.source)
+        elseif it.cacheSkipped then
+            -- extractable, just not held in memory - counted with source
+            withSrc = withSrc + 1
+            bytes = bytes + (it.bytes or 0)
         else
             withoutSrc = withoutSrc + 1
         end
     end
     return withSrc, withoutSrc, bytes
+end
+
+function Scripts.skippedCount()
+    local n = 0
+    for _, it in ipairs(Scripts.state.items or {}) do
+        if it.cacheSkipped then n = n + 1 end
+    end
+    return n
+end
+
+-- Source for an item: cached copy if present, otherwise re-extracted from the
+-- live instance when the scan skipped caching it. Bounded by maxScriptBytes.
+function Scripts.ensureSource(item)
+    if not item then return nil end
+    if item.source then return item.source end
+    if not item.cacheSkipped or not item.inst then return nil end
+    local src, method = Scripts.extract(item.inst)
+    if not src then return nil end
+    if not item.method and method then item.method = method end
+    if not item.hash then item.hash = T.hashString(src) end
+    if #src > Config.maxScriptBytes then
+        src = string.sub(src, 1, Config.maxScriptBytes) .. "\n--[[ UltraDumper: truncated at " .. tostring(Config.maxScriptBytes) .. " bytes ]]"
+        item.capped = true
+    end
+    return src
 end
 
 function Scripts.buildIndex()
@@ -1391,8 +1428,9 @@ function Scripts.buildIndex()
     lines[#lines + 1] = "# Ultra Dumper script index"
     lines[#lines + 1] = "# place " .. T.placeId() .. "  generated " .. T.timestamp()
     local withSrc, withoutSrc, bytes = Scripts.counts()
-    lines[#lines + 1] = string.format("# total %d  dumped %d  failed %d  duplicate %d  bytecode %d  cached %d bytes",
-        #items, withSrc, withoutSrc, Scripts.state.duplicates or 0, Scripts.state.bytecodeCount or 0, bytes)
+    lines[#lines + 1] = string.format("# total %d  dumped %d  failed %d  not_cached %d  duplicate %d  bytecode %d  cached %d bytes",
+        #items, withSrc, withoutSrc, Scripts.skippedCount(), Scripts.state.duplicates or 0,
+        Scripts.state.bytecodeCount or 0, bytes)
     local methods = {}
     for m, n in pairs(Scripts.state.methodCounts or {}) do
         methods[#methods + 1] = m .. "=" .. n
@@ -1403,11 +1441,12 @@ function Scripts.buildIndex()
     for i = 1, #items do
         local it = items[i]
         local base = string.format("%03d_%s", i, T.sanitizeName(it.path))
-        if it.source then
+        if it.source or it.cacheSkipped then
             local file = "scripts/" .. base .. ".lua"
             lines[#lines + 1] = string.format("%03d | %s | %s | %d bytes | %s | %s",
                 i, it.class or "?", it.method or "?", it.bytes or 0, file, it.path)
             local notes = {}
+            if it.cacheSkipped then notes[#notes + 1] = "source not cached (cache limit) - re-extracted on preview/dump/save" end
             if it.capped then notes[#notes + 1] = "source truncated to " .. tostring(Config.maxScriptBytes) .. " bytes" end
             if it.duplicateOf then notes[#notes + 1] = "duplicate of #" .. tostring(it.duplicateOf) end
             if it.hash then notes[#notes + 1] = "hash=" .. it.hash end
@@ -1430,24 +1469,34 @@ function Scripts.buildIndex()
     return table.concat(lines, "\n")
 end
 
-function Scripts.dumpAllInternal()
+-- Always rescans the game for scripts before writing, so Dump All never
+-- dumps a stale script list from an earlier scan.
+function Scripts.dumpAllInternal(opts)
+    opts = opts or {}
     if not FS.canWrite() then
         error("executor has no writefile/appendfile - scan and use Copy / preview instead")
     end
-    if not Scripts.state.scanned or #Scripts.state.items == 0 then
-        Dump.logLine("[scripts] scanning game for scripts ...")
-        local ok, resOrErr = Scripts.scan(function(count, path)
-            if count > 0 and count % 10 == 0 then
-                Dump.logLine(string.format("[scripts] found #%d %s", count, T.shortText(path, 90)))
-            end
-        end)
-        if not ok then
-            if #Scripts.state.items == 0 then
-                error("scan failed: " .. tostring(resOrErr))
-            end
-            Dump.logLine("[scripts] scan partial: " .. tostring(resOrErr))
-        end
+    if Scripts.state.scanning then
+        error("scan already running - wait for it or press Stop, then Dump All again")
     end
+    Dump.logLine("[scripts] scanning game for scripts before dump ...")
+    if UI and UI.setStatus then pcall(UI.setStatus, "Scanning game scripts before dump...") end
+    local ok, resOrErr = Scripts.scan({ force = opts.force ~= false }, function(count, path)
+        if count > 0 and count % 10 == 0 then
+            Dump.logLine(string.format("[scripts] found #%d %s", count, T.shortText(path, 90)))
+            if UI and UI.setStatus then
+                pcall(UI.setStatus, string.format("Scanning before dump: %d scripts (%s)", count, T.shortText(path, 40)))
+            end
+        end
+    end)
+    if not ok then
+        if #Scripts.state.items == 0 then
+            error("scan failed: " .. tostring(resOrErr))
+        end
+        Dump.logLine("[scripts] scan partial: " .. tostring(resOrErr))
+    end
+    Dump.logLine(string.format("[scripts] scan done: %d containers (visited %d, %.2fs) -> dumping",
+        #Scripts.state.items, Scripts.state.visited or 0, Scripts.state.elapsed or 0))
     local folder = FS.scriptsFolder()
     local bcFolder = FS.bytecodeFolder()
     FS.ensureFolder(FS.placeFolder())
@@ -1467,9 +1516,11 @@ function Scripts.dumpAllInternal()
         end
         local it = items[i]
         local base = string.format("%03d_%s", i, T.sanitizeName(it.path))
-        if it.source then
+        -- ensureSource re-extracts on demand for scripts the scan did not cache
+        local src = Scripts.ensureSource(it)
+        if src then
             local fileName = base .. ".lua"
-            local okW, errW = FS.writeFile(folder .. "/" .. fileName, it.source)
+            local okW, errW = FS.writeFile(folder .. "/" .. fileName, src)
             if okW then
                 okCount = okCount + 1
             else
@@ -1479,11 +1530,11 @@ function Scripts.dumpAllInternal()
             if allBytes < Config.maxAllScriptsBytes then
                 local header = "\n-- ============================================================\n"
                     .. "-- [" .. string.format("%03d", i) .. "] " .. it.path
-                    .. "  (" .. tostring(it.method or "?") .. ", " .. tostring(it.bytes or #it.source) .. " bytes"
+                    .. "  (" .. tostring(it.method or "?") .. ", " .. tostring(it.bytes or #src) .. " bytes"
                     .. (it.hash and (", hash " .. it.hash) or "")
                     .. (it.duplicateOf and (", duplicate of #" .. tostring(it.duplicateOf)) or "") .. ")\n"
                     .. "-- ============================================================\n"
-                local piece = header .. it.source .. "\n"
+                local piece = header .. src .. "\n"
                 local remaining = Config.maxAllScriptsBytes - allBytes
                 if #piece > remaining then
                     piece = string.sub(piece, 1, remaining) .. "\n--[[ UltraDumper: all_scripts.txt truncated at " .. tostring(Config.maxAllScriptsBytes) .. " bytes ]]\n"
@@ -1493,6 +1544,9 @@ function Scripts.dumpAllInternal()
             end
         else
             failCount = failCount + 1
+            if it.cacheSkipped then
+                Dump.logLine("[scripts] re-extract failed for #" .. tostring(i) .. " " .. tostring(it.path))
+            end
         end
         if Config.storeBytecode and it.bytecode then
             local okB = FS.writeFile(bcFolder .. "/" .. base .. ".luac", it.bytecode)
@@ -1524,18 +1578,19 @@ end
 function Scripts.dumpSingle(index)
     local it = Scripts.state.items[index]
     if not it then return false, "no such script" end
-    if not it.source then
+    local src = Scripts.ensureSource(it)
+    if not src then
         UI.notify("No source", tostring(it.error or "unknown"), "warn")
         return false, it.error
     end
     if not FS.canWrite() then
-        T.copy(it.source, "source copied (no writefile)")
+        T.copy(src, "source copied (no writefile)")
         return true
     end
     FS.ensureFolder(FS.placeFolder())
     FS.ensureFolder(FS.scriptsFolder())
     local base = string.format("%03d_%s", index, T.sanitizeName(it.path))
-    local ok, err = FS.writeFile(FS.scriptsFolder() .. "/" .. base .. ".lua", it.source)
+    local ok, err = FS.writeFile(FS.scriptsFolder() .. "/" .. base .. ".lua", src)
     local bcNote = ""
     if ok and it.bytecode then
         FS.ensureFolder(FS.bytecodeFolder())
@@ -1590,7 +1645,7 @@ function Scripts.watchTick()
                 totalBytes = totalBytes + n
             else
                 item.source = nil
-                item.error = "cache limit reached (" .. Config.maxScriptCache .. " bytes)"
+                item.cacheSkipped = true
             end
         end
         kept[#kept + 1] = item
@@ -2538,8 +2593,9 @@ function Dump.reportInternal()
     add("")
     add("== scripts ==")
     local withSrc, withoutSrc, cachedBytes = Scripts.counts()
-    add(string.format("scanned=%s  total=%d  with source=%d  failed=%d  duplicate=%d  bytecode=%d  cached=%d bytes",
+    add(string.format("scanned=%s  total=%d  with source=%d  failed=%d  not_cached=%d  duplicate=%d  bytecode=%d  cached=%d bytes",
         tostring(Scripts.state.scanned), #(Scripts.state.items or {}), withSrc, withoutSrc,
+        Scripts.skippedCount and Scripts.skippedCount() or 0,
         Scripts.state.duplicates or 0, Scripts.state.bytecodeCount or 0, cachedBytes))
     local methods = {}
     for m, n in pairs(Scripts.state.methodCounts or {}) do methods[#methods + 1] = { m, n } end
@@ -4807,8 +4863,9 @@ function Scripts.infoText()
         tail = string.format("  |  watch %ds +%d/-%d", Config.watchInterval,
             Scripts.state.watchNew or 0, Scripts.state.watchRemoved or 0)
     end
-    return string.format("%d scripts  |  %d source  |  %d failed  |  %d dup  |  %d bytecode  |  %d bytes  |  %s%s",
-        #Scripts.state.items, withSrc, withoutSrc, Scripts.state.duplicates or 0,
+    local skipped = Scripts.skippedCount and Scripts.skippedCount() or 0
+    return string.format("%d scripts  |  %d source (%d on-demand)  |  %d failed  |  %d dup  |  %d bytecode  |  %d bytes  |  %s%s",
+        #Scripts.state.items, withSrc, skipped, withoutSrc, Scripts.state.duplicates or 0,
         Scripts.state.bytecodeCount or 0, bytes,
         #methods > 0 and table.concat(methods, ",") or "no extraction method", tail)
 end
@@ -4838,9 +4895,11 @@ function Scripts.showItem(index)
     if it.bytecodeError then meta[#meta + 1] = "-- bytecode: " .. tostring(it.bytecodeError) end
     if it.requires and #it.requires > 0 then meta[#meta + 1] = "-- requires: " .. table.concat(it.requires, " ; ") end
     if it.attempts and #it.attempts > 0 then meta[#meta + 1] = "-- attempts: " .. table.concat(it.attempts, "; ") end
-    if it.source then
+    local src = Scripts.ensureSource(it)
+    if src then
         local header = table.concat(meta, "\n")
-        Scripts.ui.preview.set(header .. "\n\n" .. it.source)
+        local note = it.cacheSkipped and "-- source not cached (cache limit) - re-extracted on preview/dump/save\n" or ""
+        Scripts.ui.preview.set(header .. "\n" .. note .. "\n" .. src)
     else
         meta[#meta + 1] = "-- reason: " .. tostring(it.error or "unknown")
         Scripts.ui.preview.set("-- no source extracted\n" .. table.concat(meta, "\n"))
@@ -4942,8 +5001,9 @@ function Scripts.scanUI()
         if ok then
             Scripts.ui.selectedIndex = nil
             if Scripts.ui.preview then Scripts.ui.preview.set("") end
-            UI.setStatus(string.format("Script scan done: %d scripts (%d dup, %d bytecode), %d bytes cached, visited %d in %.2fs",
+            UI.setStatus(string.format("Script scan done: %d scripts (%d dup, %d bytecode, %d on-demand), %d bytes cached, visited %d in %.2fs",
                 #Scripts.state.items, Scripts.state.duplicates or 0, Scripts.state.bytecodeCount or 0,
+                Scripts.skippedCount and Scripts.skippedCount() or 0,
                 Scripts.state.totalBytes, Scripts.state.visited, Scripts.state.elapsed or 0))
             UI.notify("Script scan done", #Scripts.state.items .. " script containers found", "ok")
         else
@@ -4965,8 +5025,8 @@ function Scripts.dumpAllUI()
         if not ALIVE then return end
         if ok then
             Scripts.refreshList()
-            UI.setStatus("Scripts dumped -> " .. FS.scriptsFolder() .. "/")
-            UI.notify("Scripts dumped", FS.scriptsFolder() .. "/", "ok")
+            UI.setStatus(string.format("Scan + dump done: %d scripts -> %s/", #Scripts.state.items, FS.scriptsFolder()))
+            UI.notify("Scripts scanned + dumped", #Scripts.state.items .. " scripts -> " .. FS.scriptsFolder() .. "/", "ok")
         end
     end)
 end
@@ -5047,7 +5107,7 @@ function Scripts.buildUI(page)
     })
     local preview = UI.textView(page, UDim2.new(0, 328, 0, 118), UDim2.new(0, 390, 0, 362))
     Scripts.ui.preview = preview
-    preview.set("-- Select a script on the left to preview its source.\n-- Scan reads .Source, then getscriptbytecode, then decompile(script),\n-- then decompile(bytecode). Dump All writes:\n--   " .. FS.scriptsFolder() .. "/<NNN>_<path>.lua\n--   " .. FS.bytecodeFolder() .. "/<NNN>_<path>.luac  (storeBytecode)\n--   " .. FS.scriptsFolder() .. "/scripts_index.txt\n--   " .. FS.scriptsFolder() .. "/all_scripts.txt\n-- Detached (unparented) scripts are included and marked (detached).")
+    preview.set("-- Select a script on the left to preview its source.\n-- Scan reads .Source, then getscriptbytecode, then decompile(script),\n-- then decompile(bytecode). Dump All rescans game scripts first, then writes:\n--   " .. FS.scriptsFolder() .. "/<NNN>_<path>.lua\n--   " .. FS.bytecodeFolder() .. "/<NNN>_<path>.luac  (storeBytecode)\n--   " .. FS.scriptsFolder() .. "/scripts_index.txt\n--   " .. FS.scriptsFolder() .. "/all_scripts.txt\n-- Detached (unparented) scripts are included and marked (detached).")
 
     Scripts.refreshList()
     UI.pageHooks["Scripts"] = function()

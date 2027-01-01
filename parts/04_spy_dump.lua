@@ -898,8 +898,9 @@ function Dump.reportInternal()
     add("")
     add("== scripts ==")
     local withSrc, withoutSrc, cachedBytes = Scripts.counts()
-    add(string.format("scanned=%s  total=%d  with source=%d  failed=%d  duplicate=%d  bytecode=%d  cached=%d bytes",
+    add(string.format("scanned=%s  total=%d  with source=%d  failed=%d  not_cached=%d  duplicate=%d  bytecode=%d  cached=%d bytes",
         tostring(Scripts.state.scanned), #(Scripts.state.items or {}), withSrc, withoutSrc,
+        Scripts.skippedCount and Scripts.skippedCount() or 0,
         Scripts.state.duplicates or 0, Scripts.state.bytecodeCount or 0, cachedBytes))
     local methods = {}
     for m, n in pairs(Scripts.state.methodCounts or {}) do methods[#methods + 1] = { m, n } end
