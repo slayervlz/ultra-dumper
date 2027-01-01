@@ -164,16 +164,18 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/kirty65/ultra-dumper/
 Usage:
 
 1. Sit at a PourDuel table seat (the seat part's `Owner` attribute equals your `UserId`).
-2. Be in a round; the panel shows the live status and `sent N` counter.
-3. `AUTO: ON` / `AUTO: OFF` toggles firing; drag the panel by its header. Re-running the loadstring destroys the previous instance via `getgenv().WaterMiniAutoFarm`.
+2. Be in a round. The GUI uses [kirty65/gui-library](https://github.com/kirty65/gui-library) (raw + jsDelivr fallback), theme `Sky`, opened with **RightShift**.
+3. Tabs: **Farm** (Auto Farm master toggle + Auto Slap toggle and target slider), **Status** (live state, sends, last slap), **Info**, and the library's built-in **Settings** (theme, keybind, center/hide/destroy GUI).
+4. Auto Slap is its own toggle and keeps working while Auto Farm is off. Re-running the loadstring destroys the previous instance via `getgenv().WaterMiniAutoFarm`.
 
 What it drives:
 
 - `vote` — picks `pour`, else `sink`, else `random`, else the first non-`flood` mode; honours `VoteLock` and `VoteEnds`, one vote per round/VoteEnds.
 - `start` / `stop` — simulates the client pour model (`Model.step`, glass flow, `Mod` turbo 1.8, `Ice` schedule, sink `dip`) and picks the longest hold that lands inside `Config.Target` (aim ~0.68, or sink total ~0.60 capped at load 0.640) without crossing the `PourLimit` written on PlayerGui. `stop` uses the planned `heldSteps * Pour.step`.
 - `mini` — pump (beat timing from `PumpMath.judge`), line (press + release solved against the moving `MiniMath.lineAt` target through glass `hAt`), color (cumulative base-5 prefix), splash (first `go` observation, clamped to `Config.Minis.splash.minRt`), balloon (pass at ~1.9 s), plug (open holes from the local seat part's `PlugOpen` bitmask), penguin (first tile whose `IceMath.melt` keeps the center), cups (slot from `finalSlots` inverse permutation for `rows[mySeat][dry]`), roulette (`hide`/`pull` bucket/handle pick).
+- `slap` — reads the `Slap` attribute, waits for `Phase == "Slap"` with `info.by == my seat`, and sends `Action:FireServer("slap", round, pressAt)` where `pressAt = info.aim + target / 0.92` (`PourShared.Config.Slap.speed0`). Because the client/server compute `cursor(t) = t * speed0` on the first forward segment, the sent timestamp makes the cursor equal the slider target exactly instead of depending on when the frame leaves. Default target `0.990` (ULTRA zone is `0.975..1.000`, 37 dmg); slider range `0.976..1.000`, rounding 3. Deduped per `info.at`/round; fires `fireLead = 15 ms` ahead of `pressAt` so a 12 ms loop tick or frame hitch cannot land past the window, while the argument stays `pressAt`.
 
-Verified with Lua 5.3 syntax parse and a fengari mock harness (18 tests: vote/pour/stop/sink/turbo/ice/limits and all 9 minis). No live Roblox client was available in the build environment.
+Verified with Lua 5.3 syntax parse and a fengari mock harness (22 tests: vote/pour/stop/sink/turbo/ice/limits, all 9 minis, and 4 Auto Slap tests covering exact pressAt/cursor/ULTRA, seat/phase/window guards, independent toggle, and slider range). No live Roblox client was available in the build environment.
 
 ## Repository layout
 

@@ -10,10 +10,18 @@
       Action:FireServer("start", Round, TurnNo)
       Action:FireServer("stop", Round, TurnNo, heldSeconds)
       Action:FireServer("mini", Round, st.n, pick)
+      Action:FireServer("slap", Round, pressAt)
 
     Supported modes/minis:
       pour, sink (simulated safe hold duration)
       pump, line, color, splash, balloon, plug, penguin, cups, roulette
+
+    Auto Slap:
+      pressAt = aim + target / 0.92 (PourShared.Config.Slap.speed0), sent as the
+      slap argument so the server cursor(pressAt - aim) equals target exactly.
+      Default target 0.990 = ULTRA zone (0.975..1.000), 37 dmg. Slider 0.976..1.000.
+
+    GUI: kirty65/gui-library (raw + jsDelivr fallback), RightShift toggles.
 
     Requirements:
       - sit at a PourDuel table seat (seat part Owner == LocalPlayer.UserId)
@@ -65,6 +73,28 @@ local PUMP = {
 local LINE_MAX_HOLD = 8.0
 local LINE_VOL_DELAY = 0.1
 local VOTE_PREFERRED = { "pour", "sink", "random" }
+
+-- Slap: cursor(t) = t * speed0 on the first forward segment (PourShared.Config.Slap).
+-- ULTRA zone = cursor <= 1.0 (dmg 37). Sending the planned pressAt as the remote
+-- argument makes the server compute cursor(pressAt - aim) = slapTarget exactly.
+local SLAP = {
+    speed0 = 0.92,
+    minTarget = 0.976,
+    maxTarget = 1.0,
+    defaultTarget = 0.99,
+    -- Start firing this many seconds before pressAt so one main-loop tick (~12ms)
+    -- or a frame hitch never lands past the ULTRA window; the argument is still
+    -- pressAt itself, so the cursor value is unaffected by when the frame leaves.
+    fireLead = 0.015,
+    zones = {
+        { id = "weak", name = "WEAK", to = 0.30, dmg = 17 },
+        { id = "good", name = "GOOD", to = 0.54, dmg = 20 },
+        { id = "great", name = "GREAT", to = 0.72, dmg = 24 },
+        { id = "strong", name = "STRONG", to = 0.86, dmg = 28 },
+        { id = "mega", name = "MEGA", to = 0.975, dmg = 31 },
+        { id = "ultra", name = "ULTRA", to = 1.0, dmg = 37 },
+    },
+}
 
 local function clamp(v, lo, hi)
     if v < lo then
@@ -546,6 +576,19 @@ local S = {
         label = "",
     },
     minis = {},
+    slapEnabled = true,
+    slapTarget = SLAP.defaultTarget,
+    slap = {
+        key = nil,
+        armedAt = nil,
+        pressAt = nil,
+        count = 0,
+        lastZone = "-",
+        lastCursor = 0,
+        lastPressAt = nil,
+        lastError = nil,
+        label = "waiting",
+    },
 }
 for _, g in ipairs({ "pump", "line", "color", "splash", "balloon", "plug", "penguin", "cups", "roulette" }) do
     S.minis[g] = {}
@@ -1341,6 +1384,121 @@ local MINI_HANDLERS = {
     end,
 }
 
+-- ---------------------------------------------------------------- slap
+
+local function slapCursorAt(t)
+    if t <= 0 then
+        return 0
+    end
+    local speed = SLAP.speed0
+    local n = t
+    local count = 0
+    while count < 400 do
+        local q = 1 / speed
+        if n < q then
+            local u = n / q
+            if count % 2 == 0 then
+                return u
+            end
+            return 1 - u
+        end
+        n = n - q
+        speed = speed * 1.15
+        count = count + 1
+    end
+    return 0
+end
+
+local function slapZone(cursor)
+    for _, z in ipairs(SLAP.zones) do
+        if cursor <= z.to then
+            return z
+        end
+    end
+    return SLAP.zones[#SLAP.zones]
+end
+
+local function handleSlap(now, model, round, phase, seatId)
+    local sl = S.slap
+    if not S.slapEnabled then
+        sl.label = "off"
+        return
+    end
+    if phase ~= "Slap" then
+        sl.label = "waiting"
+        return
+    end
+    local info = decode(model:GetAttribute("Slap"))
+    if type(info) ~= "table" then
+        sl.label = "waiting for Slap info"
+        return
+    end
+    if not seatId or info.by ~= seatId then
+        sl.label = "watching"
+        return
+    end
+    local aim = tonumber(info.aim)
+    local ends = tonumber(info.ends)
+    if not aim or not ends or ends <= aim then
+        sl.label = "bad slap window"
+        return
+    end
+    local key = tostring(info.at) .. ":" .. tostring(info.round or round)
+    if sl.key ~= key then
+        sl.key = key
+        sl.firedKey = nil
+        local target = tonumber(S.slapTarget) or SLAP.defaultTarget
+        if target < SLAP.minTarget then
+            target = SLAP.minTarget
+        end
+        if target > SLAP.maxTarget then
+            target = SLAP.maxTarget
+        end
+        local pressAt = aim + target / SLAP.speed0
+        if pressAt > ends then
+            pressAt = ends
+        end
+        sl.pressAt = pressAt
+        sl.target = target
+        sl.label = string.format("armed %.3f", target)
+    end
+    local pressAt = sl.pressAt
+    if not pressAt then
+        return
+    end
+    if now > ends + 0.1 then
+        sl.label = "missed"
+        return
+    end
+    if now < pressAt - SLAP.fireLead then
+        sl.label = string.format("armed %.2fs", pressAt - now)
+        return
+    end
+    if sl.firedKey == key then
+        return
+    end
+    sl.firedKey = key
+    local cursor = slapCursorAt(pressAt - aim)
+    local zone = slapZone(cursor)
+    if fireAction("slap", tonumber(info.round) or round, pressAt) then
+        sl.count = sl.count + 1
+        sl.lastZone = zone.name
+        sl.lastCursor = cursor
+        sl.lastPressAt = pressAt
+        sl.lastError = nil
+        sl.label = string.format("%s %.3f", zone.name, cursor)
+        S.status = string.format("slap %s cursor=%.3f", zone.name, cursor)
+    else
+        sl.lastError = "fire failed"
+        sl.label = "fire failed"
+    end
+end
+
+local function setSlapEnabled(v)
+    S.slapEnabled = v and true or false
+    API.slapEnabled = S.slapEnabled
+end
+
 -- ---------------------------------------------------------------- tick
 
 local lastUiAt = 0
@@ -1367,6 +1525,9 @@ local function tick()
 
     local round = tonumber(model:GetAttribute("Round")) or 0
     local phase = tostring(model:GetAttribute("Phase") or "Idle")
+
+    -- Auto Slap runs on its own toggle, independent of the Auto Farm master.
+    handleSlap(now, model, round, phase, seatId)
 
     -- Finish a pending pour stop even if the panel was toggled off mid-hold.
     local p = S.pour
@@ -1447,159 +1608,213 @@ end
 
 -- ---------------------------------------------------------------- UI
 
-local gui = nil
-local statusLabel = nil
-local toggleButton = nil
-local sentLabel = nil
+local LIB_URL = "https://raw.githubusercontent.com/kirty65/gui-library/main/gui_library.lua"
+local LIB_URL_FALLBACK = "https://cdn.jsdelivr.net/gh/kirty65/gui-library@main/gui_library.lua"
+
+local ui = {
+    Library = nil,
+    statusInfo = nil,
+    sentInfo = nil,
+    slapInfo = nil,
+    slapPressInfo = nil,
+    slapCountInfo = nil,
+    farmToggle = nil,
+    slapToggle = nil,
+}
+
+local function loadLibrary()
+    for _, url in ipairs({ LIB_URL, LIB_URL_FALLBACK }) do
+        local ok, res = pcall(function()
+            local fn = loadstring(game:HttpGet(url))
+            if type(fn) ~= "function" then
+                error("loadstring returned " .. type(fn))
+            end
+            return fn()
+        end)
+        if ok and type(res) == "table" and type(res.CreateWindow) == "function" then
+            return res
+        end
+    end
+    return nil
+end
 
 local function setEnabled(v)
     S.enabled = v and true or false
     API.enabled = S.enabled
-    if toggleButton then
-        toggleButton.Text = S.enabled and "AUTO: ON" or "AUTO: OFF"
-        toggleButton.BackgroundColor3 = S.enabled and Color3.fromRGB(38, 132, 92) or Color3.fromRGB(110, 46, 46)
+    if ui.farmToggle and ui.farmToggle.Value ~= S.enabled then
+        pcall(function()
+            ui.farmToggle:SetValue(S.enabled)
+        end)
     end
 end
 API.setEnabled = setEnabled
 
+local function setSlapEnabled(v)
+    S.slapEnabled = v and true or false
+    API.slapEnabled = S.slapEnabled
+    if ui.slapToggle and ui.slapToggle.Value ~= S.slapEnabled then
+        pcall(function()
+            ui.slapToggle:SetValue(S.slapEnabled)
+        end)
+    end
+end
+API.setSlapEnabled = setSlapEnabled
+
+local function setSlapTarget(v)
+    local t = tonumber(v) or SLAP.defaultTarget
+    if t < SLAP.minTarget then
+        t = SLAP.minTarget
+    end
+    if t > SLAP.maxTarget then
+        t = SLAP.maxTarget
+    end
+    S.slapTarget = t
+    -- re-arm the current/next slap with the new target
+    S.slap.key = nil
+    S.slap.firedKey = nil
+end
+API.setSlapTarget = setSlapTarget
+
 local function buildUi()
     local ok, err = pcall(function()
-        local UserInputService = game:GetService("UserInputService")
-        local parent = nil
-        pcall(function()
-            if type(gethui) == "function" then
-                parent = gethui()
-            end
-        end)
-        if not parent then
-            pcall(function()
-                parent = LocalPlayer:FindFirstChildOfClass("PlayerGui")
-            end)
-        end
-        if not parent then
-            pcall(function()
-                parent = game:GetService("CoreGui")
-            end)
-        end
-        if not parent then
+        local Library = loadLibrary()
+        if not Library then
+            warn("[WaterMiniAutoFarm] gui-library failed to load (raw + jsDelivr both failed)")
             return
         end
-
-        gui = Instance.new("ScreenGui")
-        gui.Name = "WaterMiniAutoFarm"
-        gui.ResetOnSpawn = false
-        gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-        gui.Parent = parent
-
-        local panel = Instance.new("Frame")
-        panel.Name = "Panel"
-        panel.Size = UDim2.new(0, 340, 0, 96)
-        panel.Position = UDim2.new(0, 18, 0, 18)
-        panel.BackgroundColor3 = Color3.fromRGB(20, 23, 30)
-        panel.BackgroundTransparency = 0.06
-        panel.BorderSizePixel = 0
-        panel.Parent = gui
-
-        local corner = Instance.new("UICorner")
-        corner.CornerRadius = UDim.new(0, 8)
-        corner.Parent = panel
-
-        local stroke = Instance.new("UIStroke")
-        stroke.Color = Color3.fromRGB(64, 92, 120)
-        stroke.Thickness = 1
-        stroke.Transparency = 0.25
-        stroke.Parent = panel
-
-        local title = Instance.new("TextLabel")
-        title.Name = "Title"
-        title.Size = UDim2.new(1, 0, 0, 26)
-        title.BackgroundTransparency = 1
-        title.Font = Enum.Font.Code
-        title.TextSize = 14
-        title.TextXAlignment = Enum.TextXAlignment.Left
-        title.TextColor3 = Color3.fromRGB(190, 230, 255)
-        title.Text = "  WATER MINI AUTO FARM"
-        title.Parent = panel
-
-        statusLabel = Instance.new("TextLabel")
-        statusLabel.Name = "Status"
-        statusLabel.Size = UDim2.new(1, -16, 0, 34)
-        statusLabel.Position = UDim2.new(0, 8, 0, 26)
-        statusLabel.BackgroundTransparency = 1
-        statusLabel.Font = Enum.Font.Code
-        statusLabel.TextSize = 12
-        statusLabel.TextWrapped = true
-        statusLabel.TextXAlignment = Enum.TextXAlignment.Left
-        statusLabel.TextColor3 = Color3.fromRGB(210, 214, 222)
-        statusLabel.Text = "starting..."
-        statusLabel.Parent = panel
-
-        sentLabel = Instance.new("TextLabel")
-        sentLabel.Name = "Sent"
-        sentLabel.Size = UDim2.new(0, 140, 0, 24)
-        sentLabel.Position = UDim2.new(0, 8, 0, 64)
-        sentLabel.BackgroundTransparency = 1
-        sentLabel.Font = Enum.Font.Code
-        sentLabel.TextSize = 12
-        sentLabel.TextXAlignment = Enum.TextXAlignment.Left
-        sentLabel.TextColor3 = Color3.fromRGB(140, 200, 170)
-        sentLabel.Text = "sent 0"
-        sentLabel.Parent = panel
-
-        toggleButton = Instance.new("TextButton")
-        toggleButton.Name = "Toggle"
-        toggleButton.Size = UDim2.new(0, 160, 0, 24)
-        toggleButton.Position = UDim2.new(1, -168, 0, 64)
-        toggleButton.BackgroundColor3 = Color3.fromRGB(38, 132, 92)
-        toggleButton.BorderSizePixel = 0
-        toggleButton.Font = Enum.Font.Code
-        toggleButton.TextSize = 13
-        toggleButton.TextColor3 = Color3.fromRGB(240, 246, 250)
-        toggleButton.Text = "AUTO: ON"
-        toggleButton.Parent = panel
-        local btnCorner = Instance.new("UICorner")
-        btnCorner.CornerRadius = UDim.new(0, 6)
-        btnCorner.Parent = toggleButton
-
-        local dragging = false
-        local dragStart = nil
-        local startPos = nil
-        panel.InputBegan:Connect(function(input)
-            if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-                dragging = true
-                dragStart = input.Position
-                startPos = panel.Position
-                input.Changed:Connect(function()
-                    if input.UserInputState == Enum.UserInputState.End then
-                        dragging = false
-                    end
-                end)
-            end
+        ui.Library = Library
+        pcall(function()
+            Library:SetTheme("Sky")
         end)
-        UserInputService.InputChanged:Connect(function(input)
-            if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
-                local delta = input.Position - dragStart
-                panel.Position = UDim2.new(
-                    startPos.X.Scale,
-                    startPos.X.Offset + delta.X,
-                    startPos.Y.Scale,
-                    startPos.Y.Offset + delta.Y
-                )
-            end
+
+        local Window = Library:CreateWindow({
+            Title = "Water Mini Auto Farm",
+            Author = "by kirty65  -  v3",
+            Icon = "~",
+            Footer = "RightShift to hide  -  Water Minigames! auto farm + Auto Slap",
+            Size = UDim2.fromOffset(720, 520),
+            AutoShow = true,
+        })
+
+        -- Farm tab ---------------------------------------------------------------------------------
+        local farmTab = Window:AddTab("Farm")
+        local farmG = farmTab:AddGroupbox({ Name = "Auto Farm", Side = "Left" })
+        local slapG = farmTab:AddGroupbox({ Name = "Auto Slap", Side = "Right" })
+
+        ui.farmToggle = farmG:AddToggle("AutoFarm", {
+            Text = "Auto Farm (master)",
+            Default = S.enabled == true,
+        })
+        ui.farmToggle:OnChanged(function(v)
+            setEnabled(v == true)
         end)
-        toggleButton.MouseButton1Click:Connect(function()
-            setEnabled(not S.enabled)
+        farmG:AddInfo({
+            Title = "Modes",
+            Text = "Vote, pour/sink, and all 9 minis: pump, line, color, splash, balloon, plug, penguin, cups, roulette.",
+        })
+
+        ui.slapToggle = slapG:AddToggle("AutoSlap", {
+            Text = "Auto Slap (best ULTRA)",
+            Default = S.slapEnabled == true,
+        })
+        ui.slapToggle:OnChanged(function(v)
+            setSlapEnabled(v == true)
         end)
+
+        local targetSlider = slapG:AddSlider("SlapTarget", {
+            Text = "Target cursor power",
+            Default = S.slapTarget,
+            Min = SLAP.minTarget,
+            Max = SLAP.maxTarget,
+            Rounding = 3,
+        })
+        targetSlider:OnChanged(function(v)
+            setSlapTarget(v)
+        end)
+        slapG:AddInfo({
+            Title = "ULTRA window: 0.975 - 1.000 (37 dmg)",
+            Text = "Fires on its own switch even when Auto Farm is off. Default 0.990 sits inside ULTRA with margin on both sides; the sent timestamp is computed from the game's 0.92 speed constant.",
+        })
+
+        -- Status tab -------------------------------------------------------------------------------
+        local statusTab = Window:AddTab("Status")
+        local liveG = statusTab:AddGroupbox({ Name = "Live Status", Side = "Left" })
+        ui.statusInfo = liveG:AddInfo({ Title = "State", Text = S.status })
+        ui.sentInfo = liveG:AddInfo({ Title = "Sends", Text = tostring(S.sent) })
+
+        local slapStatusG = statusTab:AddGroupbox({ Name = "Auto Slap", Side = "Right" })
+        ui.slapInfo = slapStatusG:AddInfo({ Title = "Last Slap", Text = "-" })
+        ui.slapPressInfo = slapStatusG:AddInfo({ Title = "Press Timing", Text = "-" })
+        ui.slapCountInfo = slapStatusG:AddInfo({ Title = "Slaps", Text = "0" })
+
+        -- Info tab ---------------------------------------------------------------------------------
+        local infoTab = Window:AddTab("Info")
+        local howG = infoTab:AddGroupbox({ Name = "How it works", Side = "Left" })
+        howG:AddLabel({
+            Text = "Auto Farm reads the PourDuel attributes and fires the real Action remote: vote, start, stop, mini.",
+            DoesWrap = true,
+        })
+        howG:AddLabel({
+            Text = "Auto Slap reads the Slap attribute, waits for the slap phase on your seat, and sends Action:FireServer(\"slap\", Round, pressAt) where pressAt = aim + target / 0.92. The server computes the cursor from that value, so it lands on the chosen ULTRA power regardless of frame timing.",
+            DoesWrap = true,
+        })
+
+        local ctrlG = infoTab:AddGroupbox({ Name = "Controls", Side = "Right" })
+        ctrlG:AddLabel({
+            Text = "RightShift toggles the menu. Change it under Settings > Controls.",
+            DoesWrap = true,
+        })
+        ctrlG:AddLabel({
+            Text = "Auto Slap has its own toggle and keeps working while Auto Farm is paused.",
+            DoesWrap = true,
+        })
+        ctrlG:AddLabel({
+            Text = "Themes, Hide window, Center and Destroy GUI live in the built-in Settings tab.",
+            DoesWrap = true,
+        })
 
         uiRefresh = function()
-            if statusLabel then
-                statusLabel.Text = S.status
+            if ui.statusInfo then
+                ui.statusInfo:SetText(S.status)
             end
-            if sentLabel then
-                sentLabel.Text = "sent " .. tostring(S.sent)
+            if ui.sentInfo then
+                ui.sentInfo:SetText(tostring(S.sent))
+            end
+            if ui.slapInfo then
+                local sl = S.slap
+                if sl.lastPressAt then
+                    ui.slapInfo:SetText(string.format("%s  cursor %.3f  (%.0f dmg)", sl.lastZone, sl.lastCursor, (slapZone(sl.lastCursor).dmg)))
+                else
+                    ui.slapInfo:SetText(sl.label or "-")
+                end
+            end
+            if ui.slapPressInfo then
+                local sl = S.slap
+                if sl.lastPressAt then
+                    ui.slapPressInfo:SetText(string.format("pressAt %.4f", sl.lastPressAt))
+                else
+                    ui.slapPressInfo:SetText(sl.label or "-")
+                end
+            end
+            if ui.slapCountInfo then
+                ui.slapCountInfo:SetText(tostring(S.slap.count))
             end
         end
-        setEnabled(S.enabled)
+
+        Library:OnUnload(function()
+            API.destroy()
+        end)
+
+        local okNotify, errNotify = pcall(function()
+            Library:Notify({
+                Title = "Water Mini Auto Farm",
+                Description = "v3 loaded - Auto Slap targets ULTRA (0.990 default). RightShift toggles.",
+                Time = 4,
+            })
+        end)
+        if not okNotify then
+            warn("[WaterMiniAutoFarm] notify failed: " .. tostring(errNotify))
+        end
     end)
     if not ok then
         warn("[WaterMiniAutoFarm] UI failed: " .. tostring(err))
@@ -1611,6 +1826,9 @@ end
 API.tick = tick
 API.state = S
 API.setEnabled = setEnabled
+API.setSlapEnabled = setSlapEnabled
+API.setSlapTarget = setSlapTarget
+API.slapEnabled = S.slapEnabled
 API._test = {
     PumpMath = PumpMath,
     IceMath = IceMath,
@@ -1621,6 +1839,9 @@ API._test = {
     planPour = planPour,
     finalSlots = finalSlots,
     penguinSafeTile = penguinSafeTile,
+    slapCursorAt = slapCursorAt,
+    slapZone = slapZone,
+    SLAP = SLAP,
 }
 
 local manual = ENV.WATER_MINI_AUTOFARM_MANUAL == true
@@ -1630,11 +1851,12 @@ function API.destroy()
         return
     end
     API.destroyed = true
-    if gui then
+    local lib = ui.Library
+    ui.Library = nil
+    if lib then
         pcall(function()
-            gui:Destroy()
+            lib:Unload()
         end)
-        gui = nil
     end
 end
 
