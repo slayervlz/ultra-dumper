@@ -79,9 +79,7 @@ local LINE_VOL_DELAY = 0.1
 local BALLOON = {
     limitMax = 11,
     minHold = 0.25,
-    holdTarget = 1.9,
-    safety = 0.35,
-    fireLead = 0.02,
+    fireLead = 0.015,
 }
 
 -- Slap: cursor(t) = t * speed0 on the first forward segment (PourShared.Config.Slap).
@@ -1213,29 +1211,11 @@ local function handleBalloon(now, round, st, mySeatId)
     end
     local air = tonumber(st.air) or 0
     local total = air + math.max(0, elapsed) * rate
-    -- Seconds from now until the balloon reaches limitMax / bursts.
-    local burstIn = (BALLOON.limitMax - total) / rate
-    local burstAt = tonumber(st.burstAt)
-    if burstAt and burstAt > at then
-        local deadline = burstAt + (tonumber(st.wait) or 0) - now
-        if deadline < burstIn then
-            burstIn = deadline
-        end
-    end
-    if burstIn < 0 then
-        burstIn = 0
-    end
-    -- Hold for cash when there is room; otherwise pass as soon as the
-    -- 0.25s minHold allows, always leaving `safety` for the action to land.
-    local passElapsed = elapsed + burstIn - BALLOON.safety
-    if passElapsed > BALLOON.holdTarget then
-        passElapsed = BALLOON.holdTarget
-    end
+    -- Pass at the first tick the 0.25s server minHold is provably behind us.
+    -- Holding for cash is what gets the balloon popped when it arrives hot or
+    -- when Pace.rate is high; 15ms of lead covers the tick quantisation.
     local minPass = BALLOON.minHold + BALLOON.fireLead
-    if passElapsed < minPass then
-        passElapsed = minPass
-    end
-    if elapsed >= passElapsed - 1e-6 then
+    if elapsed >= minPass - 1e-6 then
         local pick = math.max(1, math.floor((elapsed + 1e-6) * 1000))
         if fireMini(round, st.n, pick) then
             m.sent = true
@@ -1724,7 +1704,7 @@ local function buildUi()
 
         local Window = Library:CreateWindow({
             Title = "Water Mini Auto Farm",
-            Author = "by kirty65  -  v5",
+            Author = "by kirty65  -  v6",
             Icon = "~",
             Footer = "RightShift to hide  -  Water Minigames! auto farm + Auto Slap",
             Size = UDim2.fromOffset(720, 520),
@@ -1843,7 +1823,7 @@ local function buildUi()
         local okNotify, errNotify = pcall(function()
             Library:Notify({
                 Title = "Water Mini Auto Farm",
-                Description = "v5 loaded - random vote, exact mini timing, adaptive balloon pass, ULTRA Auto Slap. RightShift toggles.",
+                Description = "v6 loaded - random vote, exact mini timing, instant balloon pass, ULTRA Auto Slap. RightShift toggles.",
                 Time = 4,
             })
         end)
