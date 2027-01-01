@@ -72,7 +72,6 @@ local PUMP = {
 }
 local LINE_MAX_HOLD = 8.0
 local LINE_VOL_DELAY = 0.1
-local VOTE_PREFERRED = { "pour", "sink", "random" }
 
 -- Slap: cursor(t) = t * speed0 on the first forward segment (PourShared.Config.Slap).
 -- ULTRA zone = cursor <= 1.0 (dmg 37). Sending the planned pressAt as the remote
@@ -724,20 +723,19 @@ end
 
 local function chooseVote(model, modes)
     local lock = tostring(model:GetAttribute("VoteLock") or "")
-    if lock ~= "" and listHas(modes, lock) and lock ~= "flood" then
+    if lock ~= "" and lock ~= "flood" and listHas(modes, lock) then
         return lock
     end
-    for _, pref in ipairs(VOTE_PREFERRED) do
-        if listHas(modes, pref) then
-            return pref
-        end
-    end
+    local usable = {}
     for _, m in ipairs(modes) do
         if m ~= "flood" then
-            return m
+            usable[#usable + 1] = m
         end
     end
-    return nil
+    if #usable == 0 then
+        return nil
+    end
+    return usable[math.random(1, #usable)]
 end
 
 local function handleVote(now, model, round, seatPart)
@@ -751,15 +749,17 @@ local function handleVote(now, model, round, seatPart)
     end
     local modes = parseModes(model:GetAttribute("VoteModes") or "pour,dunk")
     local choice = chooseVote(model, modes)
-    S.voteKey = key
     if not choice then
+        S.voteKey = key
         S.status = "vote: no usable mode"
         return true
     end
     if seatPart and seatPart:GetAttribute("Vote") == choice then
+        S.voteKey = key
         return true
     end
     if fireAction("vote", choice) then
+        S.voteKey = key
         S.status = string.format("vote %s (round %s)", choice, tostring(round))
     end
     return true
@@ -988,9 +988,13 @@ local function handlePump(now, round, st)
         return
     end
     if t >= beats[m.idx] - 1e-6 then
-        local beat, quality = PumpMath.judge(p0, t + 1e-6)
+        -- Send the beat's exact millisecond, not the tick's arrival time: the
+        -- server judges pick against pickAt, so a late frame no longer drifts
+        -- out of the PERFECT zone.
+        local beatAt = beats[m.idx]
+        local beat, quality = PumpMath.judge(p0, beatAt + 1e-6)
         if quality > 0 and beat > m.lastBeat then
-            local pick = math.floor(t * 1000 + 0.5)
+            local pick = math.floor(beatAt * 1000 + 0.5)
             if fireMini(round, st.n, pick) then
                 m.lastBeat = beat
                 S.status = string.format("pump beat %d q%d (%dms)", beat, quality, pick)
@@ -1114,7 +1118,7 @@ local function handleColor(now, round, st)
         return
     end
     local pickAt = tonumber(st.pickAt) or 0
-    if now < pickAt - 0.05 then
+    if now < pickAt then
         return
     end
     local ends = tonumber(st.ends)
@@ -1142,7 +1146,9 @@ local function handleColor(now, round, st)
     m.idx = m.idx + 1
     m.code = m.code * 5 + val
     if fireMini(round, st.n, m.code) then
-        m.nextAt = now + 0.16
+        -- The client has no per-digit delay and slow ties go to the faster
+        -- completion; 40ms per prefix stays one send per tick under lag.
+        m.nextAt = now + 0.04
         S.status = string.format("color %d/%d code=%d", m.idx, #st.seq, m.code)
     else
         m.idx = m.idx - 1
@@ -1230,7 +1236,8 @@ local function handlePlug(now, round, st, seatPart)
             local last = m.lastHole[hole] or -1
             if now >= last then
                 if fireMini(round, st.n, pickBase + hole) then
-                    m.lastHole[hole] = now + 0.32
+                    -- Config.Minis.plug.minGap = 0.05; retry just above it.
+                    m.lastHole[hole] = now + 0.06
                     S.status = string.format("plug hole %d", hole)
                 end
             end
@@ -1334,21 +1341,14 @@ local function handleLine(now, round, st)
         end
         return
     end
-    if now >= m.releaseAt or now >= ends then
-        local b = math.floor((now - pickAt) * 1000)
-        if b > 8000 then
-            b = 8000
-        end
-        if b > m.maxMs then
-            b = m.maxMs
-        end
-        if b < m.a then
-            b = m.a
-        end
+    if now >= m.releaseAt - 1e-9 or now >= ends then
+        -- Send the solved release millisecond exactly. The client computes
+        -- elapsed on its own clock; echoing m.b keeps the server's judged
+        -- release on the solved point instead of the tick that noticed it.
+        local b = m.b
         local value = 100000 * (m.a + 1) + b
         if fireMini(round, st.n, value) then
             m.released = true
-            m.b = b
             S.status = string.format("line release a=%d b=%d", m.a, b)
         end
     end
@@ -1477,10 +1477,12 @@ local function handleSlap(now, model, round, phase, seatId)
     if sl.firedKey == key then
         return
     end
-    sl.firedKey = key
     local cursor = slapCursorAt(pressAt - aim)
     local zone = slapZone(cursor)
     if fireAction("slap", tonumber(info.round) or round, pressAt) then
+        -- Mark fired only after a successful send so a failed fire retries
+        -- inside the remaining window.
+        sl.firedKey = key
         sl.count = sl.count + 1
         sl.lastZone = zone.name
         sl.lastCursor = cursor
@@ -1689,7 +1691,7 @@ local function buildUi()
 
         local Window = Library:CreateWindow({
             Title = "Water Mini Auto Farm",
-            Author = "by kirty65  -  v3",
+            Author = "by kirty65  -  v4",
             Icon = "~",
             Footer = "RightShift to hide  -  Water Minigames! auto farm + Auto Slap",
             Size = UDim2.fromOffset(720, 520),
@@ -1808,7 +1810,7 @@ local function buildUi()
         local okNotify, errNotify = pcall(function()
             Library:Notify({
                 Title = "Water Mini Auto Farm",
-                Description = "v3 loaded - Auto Slap targets ULTRA (0.990 default). RightShift toggles.",
+                Description = "v4 loaded - random vote, exact mini timing, ULTRA Auto Slap. RightShift toggles.",
                 Time = 4,
             })
         end)
