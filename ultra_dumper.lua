@@ -1,0 +1,4290 @@
+--[[
+    Ultra Dumper v1.0.0
+    Dex-style game explorer + script dumper + remote spy + auto-farm script maker.
+
+    Tabs:
+      Explorer   - lazy instance tree, search, inspector, attributes, tags, copy path/Lua path, teleport
+      Scripts    - scan every LuaSourceContainer, dump per-script files + scripts_index.txt + all_scripts.txt
+      Remotes    - remote inventory + remote spy (namecall hook), click a call to copy a runnable snippet
+      Auto Maker - keyword-scored remote picks, one click emits a standalone auto-farm starter script
+      Dump       - full dump, tree dump (attributes JSON + tags), remotes, spy log, capabilities
+      Settings   - executor capability readout, output path, unload
+
+    Syntax: plain Lua 5.3 / Luau compatible source. No external dependencies, single file.
+    Output: UltraDumper/<placeId>/... (when the executor exposes writefile)
+]]
+
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local HttpService = game:GetService("HttpService")
+
+local SCRIPT_VERSION = "1.0.0"
+local TOGGLE_KEY = Enum.KeyCode.RightShift
+local OUTPUT_ROOT = "UltraDumper"
+local MAX_TREE_ROWS = 400
+local MAX_SEARCH_ROWS = 300
+local MAX_SPY_CALLS = 400
+local MAX_PREVIEW = 60000
+local MAX_SCRIPT_CACHE = 16 * 1024 * 1024
+local MAX_SCRIPT_BYTES = 1024 * 1024
+local MAX_ALL_SCRIPTS_BYTES = 16 * 1024 * 1024
+local MAX_TREE_NODES = 50000
+local MAX_TREE_TEXT = 8 * 1024 * 1024
+local MAX_SCAN_VISITED = 250000
+local MAX_ARGS_DEPTH = 6
+local MAX_ARGS_STRING = 2000
+local MAX_TABLE_ITEMS = 24
+local MAX_SELECTED_REMOTES = 25
+local MAX_MAKER_ROWS = 80
+
+local T = {}
+local FS = {}
+local Cap = {}
+local Scripts = {}
+local Dump = {}
+local Remotes = {}
+local Spy = {}
+local Maker = {}
+local UI = {}
+local Explorer = {}
+
+local TYPE_OF = typeof or type
+local LOCAL_PLAYER = Players.LocalPlayer
+local ENV = (type(getgenv) == "function" and select(2, pcall(getgenv))) or _G
+if type(ENV) ~= "table" then
+    ENV = _G
+end
+local ALIVE = true
+
+-- ---------------------------------------------------------------- helpers
+
+function T.clamp(v, lo, hi)
+    if v < lo then return lo end
+    if v > hi then return hi end
+    return v
+end
+
+function T.rtype(v)
+    local ok, res = pcall(TYPE_OF, v)
+    if ok then return res end
+    return type(v)
+end
+
+function T.fmtNum(n)
+    n = tonumber(n) or 0
+    if n ~= n or n == math.huge or n == -math.huge then
+        return "0"
+    end
+    if math.floor(n) == n and math.abs(n) < 1e15 then
+        return tostring(math.floor(n))
+    end
+    local s = string.format("%.6g", n)
+    if s == "-0" then s = "0" end
+    return s
+end
+
+function T.luaQuote(str)
+    local s = tostring(str)
+    s = string.gsub(s, "\\", "\\\\")
+    s = string.gsub(s, "\"", "\\\"")
+    s = string.gsub(s, "\n", "\\n")
+    s = string.gsub(s, "\r", "\\r")
+    s = string.gsub(s, "\t", "\\t")
+    s = string.gsub(s, "[%c]", function(c)
+        return string.format("\\%03d", string.byte(c))
+    end)
+    return "\"" .. s .. "\""
+end
+
+function T.fullName(inst)
+    if inst == game then return "game" end
+    local ok, res = pcall(function()
+        return inst:GetFullName()
+    end)
+    if ok and type(res) == "string" and res ~= "" then
+        return res
+    end
+    return tostring(inst)
+end
+
+function T.className(inst)
+    local ok, res = pcall(function()
+        return inst.ClassName
+    end)
+    if ok then return tostring(res) end
+    return "Instance"
+end
+
+function T.safeName(inst)
+    local ok, res = pcall(function()
+        return inst.Name
+    end)
+    if ok then return tostring(res) end
+    return "?"
+end
+
+function T.pathSegments(inst)
+    if not inst or inst == game then return {} end
+    local chain = {}
+    local node = inst
+    local guard = 0
+    while node and node ~= game and guard < 2000 do
+        chain[#chain + 1] = T.safeName(node)
+        local ok, parent = pcall(function()
+            return node.Parent
+        end)
+        if not ok then break end
+        node = parent
+        guard = guard + 1
+    end
+    local out = {}
+    for i = #chain, 1, -1 do
+        out[#out + 1] = chain[i]
+    end
+    return out
+end
+
+function T.luaInstancePath(inst)
+    if not inst or inst == game then return "game" end
+    local out = "game"
+    for _, part in ipairs(T.pathSegments(inst)) do
+        if string.match(part, "^[%a_][%w_]*$") then
+            out = out .. "." .. part
+        else
+            out = out .. ":FindFirstChild(" .. T.luaQuote(part) .. ")"
+        end
+    end
+    return out
+end
+
+function T.packArgs(...)
+    return { n = select("#", ...), ... }
+end
+
+function T.luaValue(v, depth, seen)
+    depth = depth or 0
+    seen = seen or {}
+    local t = T.rtype(v)
+    if t == "nil" then return "nil" end
+    if t == "boolean" then return tostring(v) end
+    if t == "number" then return T.fmtNum(v) end
+    if t == "string" then
+        if #v > 600 then
+            return T.luaQuote(string.sub(v, 1, 600))
+        end
+        return T.luaQuote(v)
+    end
+    if depth > MAX_ARGS_DEPTH then
+        return "nil --[[max depth]]"
+    end
+    if t == "Instance" then
+        local ok, res = pcall(T.luaInstancePath, v)
+        if ok then return res end
+        return "nil"
+    end
+    if t == "Vector3" then
+        local ok, res = pcall(function()
+            return string.format("Vector3.new(%s, %s, %s)", T.fmtNum(v.X), T.fmtNum(v.Y), T.fmtNum(v.Z))
+        end)
+        if ok then return res end
+    elseif t == "Vector2" then
+        local ok, res = pcall(function()
+            return string.format("Vector2.new(%s, %s)", T.fmtNum(v.X), T.fmtNum(v.Y))
+        end)
+        if ok then return res end
+    elseif t == "Vector3int16" or t == "Vector2int16" then
+        local ok, res = pcall(function()
+            return string.format("%s.new(%s, %s%s)", t, T.fmtNum(v.X), T.fmtNum(v.Y),
+                t == "Vector3int16" and (", " .. T.fmtNum(v.Z)) or "")
+        end)
+        if ok then return res end
+    elseif t == "CFrame" then
+        local ok, comps = pcall(function()
+            return { v:GetComponents() }
+        end)
+        if ok and type(comps) == "table" and #comps >= 12 then
+            local nums = {}
+            for i = 1, 12 do
+                nums[i] = T.fmtNum(comps[i])
+            end
+            return "CFrame.new(" .. table.concat(nums, ", ") .. ")"
+        end
+    elseif t == "Color3" then
+        local ok, res = pcall(function()
+            return string.format("Color3.fromRGB(%d, %d, %d)",
+                math.floor(v.R * 255 + 0.5), math.floor(v.G * 255 + 0.5), math.floor(v.B * 255 + 0.5))
+        end)
+        if ok then return res end
+    elseif t == "BrickColor" then
+        local ok, res = pcall(function()
+            return "BrickColor.new(" .. T.fmtNum(v.Number) .. ")"
+        end)
+        if ok then return res end
+    elseif t == "UDim" then
+        local ok, res = pcall(function()
+            return string.format("UDim.new(%s, %s)", T.fmtNum(v.Scale), T.fmtNum(v.Offset))
+        end)
+        if ok then return res end
+    elseif t == "UDim2" then
+        local ok, res = pcall(function()
+            return string.format("UDim2.new(%s, %s, %s, %s)",
+                T.fmtNum(v.X.Scale), T.fmtNum(v.X.Offset), T.fmtNum(v.Y.Scale), T.fmtNum(v.Y.Offset))
+        end)
+        if ok then return res end
+    elseif t == "Ray" then
+        local ok, res = pcall(function()
+            return "Ray.new(" .. T.luaValue(v.Origin, depth + 1, seen) .. ", " .. T.luaValue(v.Direction, depth + 1, seen) .. ")"
+        end)
+        if ok then return res end
+    elseif t == "NumberRange" then
+        local ok, res = pcall(function()
+            return string.format("NumberRange.new(%s, %s)", T.fmtNum(v.Min), T.fmtNum(v.Max))
+        end)
+        if ok then return res end
+    elseif t == "Rect" then
+        local ok, res = pcall(function()
+            return "Rect.new(" .. T.luaValue(v.Min, depth + 1, seen) .. ", " .. T.luaValue(v.Max, depth + 1, seen) .. ")"
+        end)
+        if ok then return res end
+    elseif t == "NumberSequence" then
+        local ok, res = pcall(function()
+            local kp = v.Keypoints
+            if #kp == 0 then return "NumberSequence.new(0)" end
+            return string.format("NumberSequence.new(%s, %s)", T.fmtNum(kp[1].Value), T.fmtNum(kp[#kp].Value))
+        end)
+        if ok then return res end
+    elseif t == "ColorSequence" then
+        local ok, res = pcall(function()
+            local kp = v.Keypoints
+            if #kp == 0 then return "ColorSequence.new(Color3.new(1, 1, 1))" end
+            return "ColorSequence.new(" .. T.luaValue(kp[1].Value, depth + 1, seen) .. ")"
+        end)
+        if ok then return res end
+    elseif t == "EnumItem" then
+        local ok, res = pcall(function()
+            local s = tostring(v)
+            if string.match(s, "^Enum%.") then return s end
+            return "Enum." .. s
+        end)
+        if ok then return res end
+    elseif t == "TweenInfo" then
+        local ok, res = pcall(function()
+            return "TweenInfo.new()"
+        end)
+        if ok then return res end
+    elseif t == "table" then
+        if seen[v] then
+            return "nil --[[cycle]]"
+        end
+        seen[v] = true
+        local parts = {}
+        local count = 0
+        local arrayOk = true
+        local maxIndex = 0
+        local total = 0
+        for k, val in pairs(v) do
+            total = total + 1
+            if type(k) ~= "number" or k < 1 or math.floor(k) ~= k then
+                arrayOk = false
+            else
+                if k > maxIndex then maxIndex = k end
+            end
+            if total > MAX_TABLE_ITEMS then
+                arrayOk = false
+                break
+            end
+        end
+        if arrayOk and maxIndex == total then
+            for i = 1, maxIndex do
+                local val = v[i]
+                parts[#parts + 1] = T.luaValue(val, depth + 1, seen)
+            end
+            seen[v] = nil
+            return "{" .. table.concat(parts, ", ") .. "}"
+        else
+            for k, val in pairs(v) do
+                count = count + 1
+                if count > MAX_TABLE_ITEMS then
+                    parts[#parts + 1] = "... --[[more]]"
+                    break
+                end
+                local keyCode
+                local kt = type(k)
+                if kt == "string" then
+                    keyCode = string.match(k, "^[%a_][%w_]*$") and k or ("[" .. T.luaQuote(k) .. "]")
+                elseif kt == "number" or kt == "boolean" then
+                    keyCode = "[" .. T.luaValue(k, depth + 1, seen) .. "]"
+                else
+                    keyCode = "[tostring]"
+                end
+                parts[#parts + 1] = keyCode .. " = " .. T.luaValue(val, depth + 1, seen)
+            end
+            seen[v] = nil
+            return "{" .. table.concat(parts, ", ") .. "}"
+        end
+    end
+    return "nil --[[unsupported " .. tostring(t) .. "]]"
+end
+
+function T.serializeArgsPacked(packed)
+    local parts = {}
+    local seen = {}
+    local total = 0
+    local complete = true
+    local n = packed.n or 0
+    for i = 1, n do
+        local ok, s = pcall(T.luaValue, packed[i], 0, seen)
+        if not ok then
+            s = "nil --[[error]]"
+            complete = false
+        end
+        if #s > 800 then
+            complete = false
+            s = "nil --[[oversize arg skipped]]"
+        end
+        if total + #s > MAX_ARGS_STRING then
+            complete = false
+            break
+        end
+        parts[#parts + 1] = s
+        total = total + #s + 2
+    end
+    return table.concat(parts, ", "), complete
+end
+
+function T.sanitizeName(s)
+    s = tostring(s or "script")
+    s = string.gsub(s, "[^%w%._%-]", "_")
+    if #s > 120 then
+        s = string.sub(s, 1, 120)
+    end
+    return s
+end
+
+function T.shortText(s, maxLen)
+    s = tostring(s or "")
+    if #s <= maxLen then return s end
+    return "..." .. string.sub(s, #s - maxLen + 4)
+end
+
+function T.timestamp()
+    return os.date("%Y-%m-%d %H:%M:%S")
+end
+
+function T.clock()
+    return os.date("%H:%M:%S")
+end
+
+function T.executorName()
+    if type(identifyexecutor) == "function" then
+        local ok, a, b = pcall(identifyexecutor)
+        if ok then
+            local name = tostring(a or "unknown")
+            if b then
+                name = name .. " " .. tostring(b)
+            end
+            return name
+        end
+    end
+    return "unknown"
+end
+
+function T.placeId()
+    local ok, res = pcall(function() return game.PlaceId end)
+    if ok and res then return tostring(res) end
+    return "0"
+end
+
+function T.copy(text, label)
+    text = tostring(text or "")
+    if type(setclipboard) == "function" then
+        local ok = pcall(setclipboard, text)
+        if ok then
+            UI.notify("Copied", label or (tostring(#text) .. " chars copied to clipboard"), "ok")
+            return true
+        end
+    end
+    UI.notify("Clipboard unavailable", "Executor has no setclipboard", "error")
+    return false
+end
+
+
+-- ---------------------------------------------------------------- capabilities + filesystem
+
+Cap.flags = {
+    { key = "writefile", test = function() return type(writefile) == "function" end, label = "writefile" },
+    { key = "appendfile", test = function() return type(appendfile) == "function" end, label = "appendfile" },
+    { key = "readfile", test = function() return type(readfile) == "function" end, label = "readfile" },
+    { key = "delfile", test = function() return type(delfile) == "function" end, label = "delfile" },
+    { key = "makefolder", test = function() return type(makefolder) == "function" end, label = "makefolder" },
+    { key = "isfolder", test = function() return type(isfolder) == "function" end, label = "isfolder" },
+    { key = "decompile", test = function() return type(decompile) == "function" end, label = "decompile" },
+    { key = "getscriptbytecode", test = function() return type(getscriptbytecode) == "function" end, label = "getscriptbytecode" },
+    { key = "setclipboard", test = function() return type(setclipboard) == "function" end, label = "setclipboard" },
+    { key = "hookmetamethod", test = function() return type(hookmetamethod) == "function" end, label = "hookmetamethod" },
+    { key = "getrawmetatable", test = function() return type(getrawmetatable) == "function" end, label = "getrawmetatable" },
+    { key = "setreadonly", test = function() return type(setreadonly) == "function" end, label = "setreadonly" },
+    { key = "getnamecallmethod", test = function() return type(getnamecallmethod) == "function" end, label = "getnamecallmethod" },
+    { key = "checkcaller", test = function() return type(checkcaller) == "function" end, label = "checkcaller" },
+    { key = "newcclosure", test = function() return type(newcclosure) == "function" end, label = "newcclosure" },
+    { key = "gethui", test = function() return type(gethui) == "function" end, label = "gethui" },
+    { key = "getgenv", test = function() return type(getgenv) == "function" end, label = "getgenv" },
+    { key = "loadstring", test = function() return type(loadstring) == "function" end, label = "loadstring" },
+    { key = "request", test = function()
+        if type(request) == "function" then return true end
+        if type(http_request) == "function" then return true end
+        local ok, syn = pcall(function() return syn end)
+        if ok and type(syn) == "table" and type(syn.request) == "function" then return true end
+        return false
+    end, label = "request" },
+}
+
+function Cap.refresh()
+    Cap.map = {}
+    for _, f in ipairs(Cap.flags) do
+        local ok, res = pcall(f.test)
+        Cap.map[f.key] = (ok and res == true)
+    end
+end
+
+Cap.refresh()
+
+function Cap.has(key)
+    return Cap.map and Cap.map[key] == true
+end
+
+function Cap.text()
+    local lines = {}
+    lines[#lines + 1] = "Ultra Dumper v" .. SCRIPT_VERSION .. " capability readout"
+    lines[#lines + 1] = "executor: " .. T.executorName()
+    lines[#lines + 1] = "placeId: " .. T.placeId()
+    lines[#lines + 1] = "generated: " .. T.timestamp()
+    lines[#lines + 1] = ""
+    for _, f in ipairs(Cap.flags) do
+        lines[#lines + 1] = string.format("%-20s %s", f.label, Cap.has(f.key) and "yes" or "NO")
+    end
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = "script dump: " .. ((Cap.has("writefile") or Cap.has("appendfile")) and "can write files" or "no writefile/appendfile - dump preview only")
+    lines[#lines + 1] = "source extraction chain: .Source -> decompile(script) -> decompile(getscriptbytecode(script))"
+    lines[#lines + 1] = "remote spy: " .. ((Cap.has("hookmetamethod") and Cap.has("getnamecallmethod")) and "available" or "unavailable on this executor")
+    return table.concat(lines, "\n")
+end
+
+function FS.placeFolder()
+    return OUTPUT_ROOT .. "/" .. T.placeId()
+end
+
+function FS.scriptsFolder()
+    return FS.placeFolder() .. "/scripts"
+end
+
+function FS.ensureFolder(path)
+    if not (Cap.has("makefolder") and Cap.has("isfolder")) then
+        return false
+    end
+    path = tostring(path):gsub("\\", "/"):gsub("/+$", "")
+    if path == "" then return false end
+    local parts = {}
+    for seg in string.gmatch(path, "[^/]+") do
+        parts[#parts + 1] = seg
+    end
+    local cur = ""
+    for i = 1, #parts do
+        if i == 1 then
+            cur = parts[i]
+        else
+            cur = cur .. "/" .. parts[i]
+        end
+        local okIs, isDir = pcall(isfolder, cur)
+        if not (okIs and isDir) then
+            pcall(makefolder, cur)
+        end
+    end
+    local okFinal, finalIs = pcall(isfolder, path)
+    return okFinal and finalIs == true
+end
+
+function FS.writeFile(path, content)
+    content = tostring(content or "")
+    if type(writefile) == "function" then
+        local ok, err = pcall(writefile, path, content)
+        if ok then return true end
+        return false, tostring(err)
+    end
+    if type(appendfile) == "function" then
+        if type(delfile) == "function" then
+            pcall(delfile, path)
+        end
+        local ok, err = pcall(appendfile, path, content)
+        if ok then return true end
+        return false, tostring(err)
+    end
+    return false, "executor has no writefile/appendfile"
+end
+
+function FS.canWrite()
+    return Cap.has("writefile") or Cap.has("appendfile")
+end
+
+function FS.writeInPlace(folder, name, content)
+    if FS.ensureFolder(folder) then
+        return FS.writeFile(folder .. "/" .. name, content)
+    end
+    return FS.writeFile(folder .. "/" .. name, content)
+end
+
+-- ---------------------------------------------------------------- dump log
+
+Dump.busy = false
+Dump.log = {}
+Dump.fileLog = {}
+
+function Dump.logLine(msg)
+    local line = "[" .. T.clock() .. "] " .. tostring(msg)
+    Dump.log[#Dump.log + 1] = line
+    while #Dump.log > 250 do
+        table.remove(Dump.log, 1)
+    end
+    Dump.fileLog[#Dump.fileLog + 1] = line
+    while #Dump.fileLog > 5000 do
+        table.remove(Dump.fileLog, 1)
+    end
+    if UI.pushLog then
+        pcall(UI.pushLog, line)
+    end
+end
+
+function Dump.runExclusive(label, fn)
+    if Dump.busy then
+        UI.notify("Busy", "Another dump is still running", "warn")
+        return false
+    end
+    Dump.busy = true
+    Dump.logLine("--- " .. label .. " ---")
+    local ok, err = pcall(fn)
+    Dump.busy = false
+    if not ok then
+        Dump.logLine("ERROR: " .. tostring(err))
+        UI.notify(label .. " failed", tostring(err), "error")
+        return false
+    end
+    return true
+end
+
+
+-- ---------------------------------------------------------------- script scanning + dumping
+
+Scripts.state = {
+    scanned = false,
+    scanning = false,
+    items = {},
+    totalBytes = 0,
+    visited = 0,
+    lastScanAt = 0,
+}
+
+function Scripts.isContainer(inst)
+    if inst == game then return false end
+    local ok, res = pcall(function()
+        return inst:IsA("LuaSourceContainer")
+    end)
+    if ok then
+        if res then return true end
+    end
+    local ok2, cls = pcall(function()
+        return inst.ClassName
+    end)
+    if not ok2 then return false end
+    return cls == "Script" or cls == "LocalScript" or cls == "ModuleScript"
+end
+
+function Scripts.extract(obj)
+    local okS, src = pcall(function()
+        return obj.Source
+    end)
+    if okS and type(src) == "string" and #src > 0 then
+        return src, "Source"
+    end
+    if Cap.has("decompile") then
+        local okD, res = pcall(decompile, obj)
+        if okD and type(res) == "string" and #res > 0 then
+            return res, "decompile(script)"
+        end
+        if Cap.has("getscriptbytecode") then
+            local okB, bc = pcall(getscriptbytecode, obj)
+            if okB and bc ~= nil then
+                local okD2, res2 = pcall(decompile, bc)
+                if okD2 and type(res2) == "string" and #res2 > 0 then
+                    return res2, "decompile(getscriptbytecode)"
+                end
+            end
+        end
+    end
+    if okS and type(src) == "string" and #src == 0 then
+        return nil, nil, "empty Source and no decompiler output"
+    end
+    return nil, nil, "no source method available"
+end
+
+function Scripts.scan(onProgress)
+    if Scripts.state.scanning then
+        return false, "scan already running"
+    end
+    Scripts.state.scanning = true
+    local items = {}
+    local totalBytes = 0
+    local visited = 0
+    local count = 0
+    local okRun, errRun = pcall(function()
+        local stack = { game }
+        while #stack > 0 and visited < MAX_SCAN_VISITED do
+            local node = table.remove(stack)
+            visited = visited + 1
+            if node ~= game and Scripts.isContainer(node) then
+                count = count + 1
+                local path = T.fullName(node)
+                local cls = T.className(node)
+                if onProgress then
+                    pcall(onProgress, count, path)
+                end
+                local src, method, err = Scripts.extract(node)
+                if src then
+                    local bytes = #src
+                    local capped = false
+                    if bytes > MAX_SCRIPT_BYTES then
+                        src = string.sub(src, 1, MAX_SCRIPT_BYTES) .. "\n--[[ UltraDumper: truncated at " .. tostring(MAX_SCRIPT_BYTES) .. " bytes ]]"
+                        capped = true
+                    end
+                    if totalBytes + #src > MAX_SCRIPT_CACHE then
+                        items[#items + 1] = {
+                            path = path, class = cls, source = nil, method = method,
+                            bytes = bytes, capped = capped, error = "cache limit reached (16 MiB)",
+                        }
+                    else
+                        totalBytes = totalBytes + #src
+                        items[#items + 1] = {
+                            path = path, class = cls, source = src, method = method,
+                            bytes = #src, capped = capped,
+                        }
+                    end
+                else
+                    items[#items + 1] = {
+                        path = path, class = cls, source = nil, method = nil,
+                        bytes = 0, error = err or "no source",
+                    }
+                end
+                if count % 3 == 0 then
+                    task.wait()
+                end
+            end
+            local okKids, kids = pcall(function()
+                return node:GetChildren()
+            end)
+            if okKids and kids then
+                for i = #kids, 1, -1 do
+                    stack[#stack + 1] = kids[i]
+                end
+            end
+            if visited % 250 == 0 then
+                task.wait()
+            end
+        end
+        table.sort(items, function(a, b)
+            return a.path < b.path
+        end)
+    end)
+    Scripts.state.scanning = false
+    if not okRun then
+        return false, tostring(errRun)
+    end
+    Scripts.state.items = items
+    Scripts.state.totalBytes = totalBytes
+    Scripts.state.visited = visited
+    Scripts.state.scanned = true
+    Scripts.state.lastScanAt = os.time()
+    return true, count
+end
+
+function Scripts.counts()
+    local withSrc, withoutSrc, bytes = 0, 0, 0
+    for _, it in ipairs(Scripts.state.items) do
+        if it.source then
+            withSrc = withSrc + 1
+            bytes = bytes + (it.bytes or #it.source)
+        else
+            withoutSrc = withoutSrc + 1
+        end
+    end
+    return withSrc, withoutSrc, bytes
+end
+
+function Scripts.buildIndex()
+    local items = Scripts.state.items
+    local lines = {}
+    lines[#lines + 1] = "# Ultra Dumper script index"
+    lines[#lines + 1] = "# place " .. T.placeId() .. "  generated " .. T.timestamp()
+    local withSrc, withoutSrc, bytes = Scripts.counts()
+    lines[#lines + 1] = string.format("# total %d  dumped %d  failed %d  cached %d bytes", #items, withSrc, withoutSrc, bytes)
+    lines[#lines + 1] = ""
+    for i = 1, #items do
+        local it = items[i]
+        if it.source then
+            local file = string.format("scripts/%03d_%s.lua", i, T.sanitizeName(it.path))
+            lines[#lines + 1] = string.format("%03d | %s | %s | %d bytes | %s | %s", i, it.class or "?", it.method or "?", it.bytes or 0, file, it.path)
+            if it.capped then
+                lines[#lines + 1] = "      note: source truncated to 1 MiB"
+            end
+        else
+            lines[#lines + 1] = string.format("%03d | %s | FAILED | %s", i, it.class or "?", it.path)
+            lines[#lines + 1] = "      reason: " .. tostring(it.error or "unknown")
+        end
+    end
+    return table.concat(lines, "\n")
+end
+
+function Scripts.dumpAllInternal()
+    if not FS.canWrite() then
+        error("executor has no writefile/appendfile - scan and use Copy / preview instead")
+    end
+    if not Scripts.state.scanned or #Scripts.state.items == 0 then
+        Dump.logLine("[scripts] scanning game for scripts ...")
+        local ok, resOrErr = Scripts.scan(function(count, path)
+            if count % 10 == 0 then
+                Dump.logLine(string.format("[scripts] found #%d %s", count, T.shortText(path, 90)))
+            end
+        end)
+        if not ok then
+            error("scan failed: " .. tostring(resOrErr))
+        end
+    end
+    local folder = FS.scriptsFolder()
+    FS.ensureFolder(FS.placeFolder())
+    FS.ensureFolder(folder)
+    local items = Scripts.state.items
+    local withSrc, withoutSrc, cachedBytes = Scripts.counts()
+    Dump.logLine(string.format("[scripts] %d containers - %d with source, %d failed, %d cached bytes", #items, withSrc, withoutSrc, cachedBytes))
+    local okCount, failCount = 0, 0
+    local allParts = {}
+    local allBytes = 0
+    for i = 1, #items do
+        local it = items[i]
+        if it.source then
+            local fileName = string.format("%03d_%s.lua", i, T.sanitizeName(it.path))
+            local okW, errW = FS.writeFile(folder .. "/" .. fileName, it.source)
+            if okW then
+                okCount = okCount + 1
+            else
+                failCount = failCount + 1
+                Dump.logLine("[scripts] write failed: " .. tostring(fileName) .. " -> " .. tostring(errW))
+            end
+            if allBytes < MAX_ALL_SCRIPTS_BYTES then
+                local header = "\n-- ============================================================\n"
+                    .. "-- [" .. string.format("%03d", i) .. "] " .. it.path
+                    .. "  (" .. tostring(it.method or "?") .. ", " .. tostring(it.bytes or #it.source) .. " bytes)\n"
+                    .. "-- ============================================================\n"
+                local piece = header .. it.source .. "\n"
+                local remaining = MAX_ALL_SCRIPTS_BYTES - allBytes
+                if #piece > remaining then
+                    piece = string.sub(piece, 1, remaining) .. "\n--[[ UltraDumper: all_scripts.txt truncated at 16 MiB ]]\n"
+                end
+                allParts[#allParts + 1] = piece
+                allBytes = allBytes + #piece
+            end
+        else
+            failCount = failCount + 1
+        end
+        if i % 4 == 0 then
+            task.wait()
+            if i % 40 == 0 then
+                Dump.logLine(string.format("[scripts] dumping %d/%d ...", i, #items))
+            end
+        end
+    end
+    local okIdx, errIdx = FS.writeFile(folder .. "/scripts_index.txt", Scripts.buildIndex())
+    if not okIdx then
+        Dump.logLine("[scripts] scripts_index.txt write failed: " .. tostring(errIdx))
+    end
+    local okAll, errAll = FS.writeFile(folder .. "/all_scripts.txt", table.concat(allParts))
+    if not okAll then
+        Dump.logLine("[scripts] all_scripts.txt write failed: " .. tostring(errAll))
+    end
+    Dump.logLine(string.format("[scripts] done: %d written, %d failed -> %s/", okCount, failCount, folder))
+    return okCount, failCount
+end
+
+function Scripts.dumpSingle(index)
+    local it = Scripts.state.items[index]
+    if not it then return false, "no such script" end
+    if not it.source then
+        UI.notify("No source", tostring(it.error or "unknown"), "warn")
+        return false, it.error
+    end
+    if not FS.canWrite() then
+        T.copy(it.source, "source copied (no writefile)")
+        return true
+    end
+    FS.ensureFolder(FS.placeFolder())
+    FS.ensureFolder(FS.scriptsFolder())
+    local fileName = string.format("%03d_%s.lua", index, T.sanitizeName(it.path))
+    local ok, err = FS.writeFile(FS.scriptsFolder() .. "/" .. fileName, it.source)
+    if ok then
+        UI.notify("Saved", FS.scriptsFolder() .. "/" .. fileName, "ok")
+        Dump.logLine("[scripts] saved single: " .. fileName)
+        return true
+    end
+    UI.notify("Save failed", tostring(err), "error")
+    return false, err
+end
+
+
+-- ---------------------------------------------------------------- remote spy (namecall hook)
+
+Spy.state = {
+    enabled = false,
+    hooked = false,
+    oldNamecall = nil,
+    calls = {},
+    lastByRemote = {},
+    dirty = false,
+    hookError = nil,
+}
+
+Spy.REMOTE_CLASSES = {
+    RemoteEvent = true,
+    RemoteFunction = true,
+    UnreliableRemoteEvent = true,
+    BindableEvent = true,
+    BindableFunction = true,
+}
+
+Spy.METHODS = {
+    FireServer = true,
+    InvokeServer = true,
+    Fire = true,
+    Invoke = true,
+}
+
+function Spy.isRemote(inst)
+    if not inst then return false end
+    local ok, res = pcall(function()
+        return inst:IsA("RemoteEvent")
+            or inst:IsA("RemoteFunction")
+            or inst:IsA("UnreliableRemoteEvent")
+            or inst:IsA("BindableEvent")
+            or inst:IsA("BindableFunction")
+    end)
+    return ok and res == true
+end
+
+function Spy.record(inst, method, packed)
+    if not Spy.state.enabled then return end
+    if not Spy.isRemote(inst) then return end
+    local argsCode, complete = T.serializeArgsPacked(packed)
+    local cls = T.className(inst)
+    local entry = {
+        path = T.fullName(inst),
+        class = cls,
+        method = method,
+        argsCode = argsCode,
+        complete = complete,
+        clock = T.clock(),
+        inst = inst,
+    }
+    entry.snippet = T.luaInstancePath(inst) .. ":" .. method .. "(" .. argsCode .. ")"
+    table.insert(Spy.state.calls, 1, entry)
+    while #Spy.state.calls > MAX_SPY_CALLS do
+        table.remove(Spy.state.calls)
+    end
+    Spy.state.lastByRemote[inst] = {
+        method = method,
+        argsCode = argsCode,
+        complete = complete,
+        clock = entry.clock,
+    }
+    Spy.state.dirty = true
+end
+
+function Spy.start()
+    if Spy.state.hooked then
+        Spy.state.enabled = true
+        return true
+    end
+    if not (Cap.has("hookmetamethod") and Cap.has("getnamecallmethod")) then
+        Spy.state.hookError = "executor lacks hookmetamethod/getnamecallmethod"
+        UI.notify("Spy unavailable", Spy.state.hookError, "error")
+        return false
+    end
+    local hookFn = function(self, ...)
+        local okM, method = pcall(getnamecallmethod)
+        if okM and Spy.state.enabled and Spy.METHODS[method] then
+            local okT, isInst = pcall(TYPE_OF, self)
+            if okT and isInst == "Instance" then
+                local skip = false
+                if Cap.has("checkcaller") then
+                    local okC, caller = pcall(checkcaller)
+                    if okC and caller then
+                        skip = true
+                    end
+                end
+                if not skip and Spy.state.enabled then
+                    pcall(Spy.record, self, method, T.packArgs(...))
+                end
+            end
+        end
+        local old = Spy.state.oldNamecall
+        if old then
+            return old(self, ...)
+        end
+        return nil
+    end
+    if type(newcclosure) == "function" then
+        local okW, wrapped = pcall(newcclosure, hookFn)
+        if okW and type(wrapped) == "function" then
+            hookFn = wrapped
+        end
+    end
+    local rawOld = nil
+    if Cap.has("getrawmetatable") then
+        local okM, mt = pcall(getrawmetatable, game)
+        if okM and type(mt) == "table" then
+            local okR, fn = pcall(rawget, mt, "__namecall")
+            if okR and type(fn) == "function" then
+                rawOld = fn
+            end
+        end
+    end
+    local okH, old = pcall(function()
+        return hookmetamethod(game, "__namecall", hookFn)
+    end)
+    if okH and type(old) ~= "function" and rawOld then
+        old = rawOld
+    end
+    if not okH or type(old) ~= "function" then
+        local reason = okH and "hookmetamethod returned no previous __namecall" or tostring(old)
+        Spy.state.hookError = reason
+        UI.notify("Spy hook failed", reason, "error")
+        return false
+    end
+    Spy.state.oldNamecall = old
+    Spy.state.hooked = true
+    Spy.state.enabled = true
+    Spy.state.hookError = nil
+    return true
+end
+
+function Spy.stop()
+    Spy.state.enabled = false
+    if not Spy.state.hooked then
+        return true
+    end
+    local old = Spy.state.oldNamecall
+    if old and Cap.has("hookmetamethod") then
+        local ok = pcall(function()
+            return hookmetamethod(game, "__namecall", old)
+        end)
+        if ok then
+            Spy.state.hooked = false
+            Spy.state.oldNamecall = nil
+            return true
+        end
+    end
+    return false
+end
+
+function Spy.clear()
+    Spy.state.calls = {}
+    Spy.state.dirty = true
+end
+
+function Spy.logText()
+    local lines = {}
+    lines[#lines + 1] = "-- Ultra Dumper remote spy log"
+    lines[#lines + 1] = "-- place " .. T.placeId() .. "  generated " .. T.timestamp()
+    lines[#lines + 1] = ""
+    for i = #Spy.state.calls, 1, -1 do
+        local c = Spy.state.calls[i]
+        local line = "[" .. c.clock .. "] (" .. c.class .. ") " .. c.snippet
+        if not c.complete then
+            line = line .. "  -- args truncated"
+        end
+        lines[#lines + 1] = line
+    end
+    return table.concat(lines, "\n")
+end
+
+function Spy.dumpLog()
+    FS.ensureFolder(FS.placeFolder())
+    local ok, err = FS.writeFile(FS.placeFolder() .. "/spy_log.txt", Spy.logText())
+    if ok then
+        Dump.logLine(string.format("[spy] %d calls -> %s/spy_log.txt", #Spy.state.calls, FS.placeFolder()))
+    else
+        Dump.logLine("[spy] write failed: " .. tostring(err))
+    end
+    return ok, err
+end
+
+-- ---------------------------------------------------------------- remote inventory
+
+function Remotes.scan()
+    local items = {}
+    local stack = { game }
+    local visited = 0
+    while #stack > 0 and visited < MAX_SCAN_VISITED do
+        local node = table.remove(stack)
+        visited = visited + 1
+        if node ~= game and Spy.isRemote(node) then
+            items[#items + 1] = {
+                inst = node,
+                path = T.fullName(node),
+                segments = T.pathSegments(node),
+                class = T.className(node),
+            }
+        end
+        local okKids, kids = pcall(function()
+            return node:GetChildren()
+        end)
+        if okKids and kids then
+            for i = #kids, 1, -1 do
+                stack[#stack + 1] = kids[i]
+            end
+        end
+        if visited % 400 == 0 then
+            task.wait()
+        end
+    end
+    table.sort(items, function(a, b)
+        return a.path < b.path
+    end)
+    return items
+end
+
+function Remotes.dumpInternal()
+    FS.ensureFolder(FS.placeFolder())
+    local items = Remotes.scan()
+    local lines = {}
+    lines[#lines + 1] = "# Ultra Dumper remote inventory"
+    lines[#lines + 1] = "# place " .. T.placeId() .. "  generated " .. T.timestamp()
+    lines[#lines + 1] = "# count " .. tostring(#items)
+    lines[#lines + 1] = ""
+    for _, r in ipairs(items) do
+        local line = r.path .. "  [" .. r.class .. "]"
+        local last = Spy.state.lastByRemote[r.inst]
+        if last then
+            line = line .. string.format("  last=%s(%s) @ %s", last.method, last.argsCode or "", last.clock or "?")
+            if not last.complete then
+                line = line .. " (args truncated)"
+            end
+        end
+        lines[#lines + 1] = line
+    end
+    local ok, err = FS.writeFile(FS.placeFolder() .. "/remotes.txt", table.concat(lines, "\n"))
+    if ok then
+        Dump.logLine(string.format("[remotes] %d found -> %s/remotes.txt", #items, FS.placeFolder()))
+    else
+        Dump.logLine("[remotes] write failed: " .. tostring(err))
+    end
+    return ok, err, items
+end
+
+-- ---------------------------------------------------------------- tree dump
+
+function T.jsonSafe(v, depth)
+    depth = depth or 0
+    if depth > 4 then return tostring(v) end
+    local tv = type(v)
+    if tv == "string" or tv == "number" or tv == "boolean" then
+        return v
+    end
+    if tv == "table" then
+        local out = {}
+        for k, val in pairs(v) do
+            out[tostring(k)] = T.jsonSafe(val, depth + 1)
+        end
+        return out
+    end
+    local ok, s = pcall(T.luaValue, v, 0, {})
+    if ok and type(s) == "string" then
+        return s
+    end
+    return tostring(v)
+end
+
+function T.instanceExtra(inst)
+    local extra = ""
+    local okA, attrs = pcall(function()
+        return inst:GetAttributes()
+    end)
+    if okA and type(attrs) == "table" and next(attrs) ~= nil then
+        local okJ, json = pcall(function()
+            return HttpService:JSONEncode(T.jsonSafe(attrs))
+        end)
+        if okJ and type(json) == "string" then
+            extra = extra .. " attrs=" .. json
+        else
+            extra = extra .. " attrs=<unencodable>"
+        end
+    end
+    local okT, tags = pcall(function()
+        return inst:GetTags()
+    end)
+    if okT and type(tags) == "table" and #tags > 0 then
+        extra = extra .. " tags=" .. table.concat(tags, ",")
+    end
+    return extra
+end
+
+function Dump.treeInternal()
+    FS.ensureFolder(FS.placeFolder())
+    Dump.logLine("[tree] walking game...")
+    local lines = {}
+    local bytes = 0
+    local nodes = 0
+    local truncated = false
+    lines[#lines + 1] = "game [DataModel]" .. (function()
+        local ok, extra = pcall(T.instanceExtra, game)
+        return (ok and extra) or ""
+    end)()
+    local stack = {}
+    local function pushChildren(node, depth)
+        local okKids, kids = pcall(function()
+            return node:GetChildren()
+        end)
+        if not okKids or not kids then return end
+        local okSort = pcall(table.sort, kids, function(a, b)
+            local an = T.safeName(a)
+            local bn = T.safeName(b)
+            if an == bn then
+                return T.className(a) < T.className(b)
+            end
+            return an < bn
+        end)
+        for i = #kids, 1, -1 do
+            stack[#stack + 1] = { inst = kids[i], depth = depth + 1 }
+        end
+    end
+    pushChildren(game, 0)
+    while #stack > 0 do
+        if nodes >= MAX_TREE_NODES or bytes >= MAX_TREE_TEXT then
+            truncated = true
+            break
+        end
+        local entry = table.remove(stack)
+        local inst = entry.inst
+        local depth = entry.depth
+        nodes = nodes + 1
+        local okLine, line = pcall(function()
+            local extra = T.instanceExtra(inst)
+            return string.rep("  ", depth) .. T.safeName(inst) .. " [" .. T.className(inst) .. "]" .. extra
+        end)
+        if not okLine then
+            line = string.rep("  ", depth) .. "<?> [<error>]"
+        end
+        lines[#lines + 1] = line
+        bytes = bytes + #line + 1
+        pushChildren(inst, depth)
+        if nodes % 300 == 0 then
+            Dump.logLine(string.format("[tree] %d nodes ...", nodes))
+            task.wait()
+        end
+    end
+    if truncated then
+        lines[#lines + 1] = "-- [[UltraDumper: tree truncated at " .. tostring(nodes) .. " nodes / " .. tostring(bytes) .. " bytes]]"
+    end
+    local content = table.concat(lines, "\n")
+    if #content > MAX_TREE_TEXT then
+        content = string.sub(content, 1, MAX_TREE_TEXT) .. "\n-- [[UltraDumper: tree.txt truncated at 8 MiB]]"
+    end
+    local ok, err = FS.writeFile(FS.placeFolder() .. "/tree.txt", content)
+    if ok then
+        Dump.logLine(string.format("[tree] %d nodes, %d bytes -> %s/tree.txt", nodes, #content, FS.placeFolder()))
+    else
+        Dump.logLine("[tree] write failed: " .. tostring(err))
+    end
+    return ok, err, nodes
+end
+
+function Dump.fullInternal()
+    local folder = FS.placeFolder()
+    FS.ensureFolder(folder)
+    Dump.logLine("=== FULL DUMP START " .. T.timestamp() .. " ===")
+    Dump.logLine("place " .. T.placeId() .. "  executor " .. T.executorName() .. "  version " .. SCRIPT_VERSION)
+    local okS, errS = pcall(Scripts.dumpAllInternal)
+    if not okS then
+        Dump.logLine("[scripts] ERROR: " .. tostring(errS))
+    end
+    local okT, errT = pcall(Dump.treeInternal)
+    if not okT then
+        Dump.logLine("[tree] ERROR: " .. tostring(errT))
+    end
+    local okR, errR = pcall(Remotes.dumpInternal)
+    if not okR then
+        Dump.logLine("[remotes] ERROR: " .. tostring(errR))
+    end
+    local okP, errP = pcall(Spy.dumpLog)
+    if not okP then
+        Dump.logLine("[spy] ERROR: " .. tostring(errP))
+    end
+    local okC, errC = FS.writeFile(folder .. "/capabilities.txt", Cap.text())
+    if not okC then
+        Dump.logLine("[caps] write failed: " .. tostring(errC))
+    end
+    FS.writeFile(folder .. "/dump_log.txt", table.concat(Dump.fileLog, "\n"))
+    Dump.logLine("=== FULL DUMP DONE " .. T.timestamp() .. " -> " .. folder .. "/ ===")
+    FS.writeFile(folder .. "/dump_log.txt", table.concat(Dump.fileLog, "\n"))
+end
+
+
+-- ---------------------------------------------------------------- auto farm maker
+
+Maker.state = {
+    scanned = false,
+    items = {},
+    totalRemotes = 0,
+    preview = "",
+    generated = false,
+    generatedCode = "",
+}
+
+Maker.POSITIVE = {
+    { "reward", 6 }, { "claim", 6 }, { "collect", 5 }, { "cash", 5 }, { "coin", 4 }, { "gem", 4 },
+    { "spin", 5 }, { "daily", 5 }, { "quest", 4 }, { "gift", 4 }, { "bonus", 5 }, { "redeem", 5 },
+    { "open", 3 }, { "crate", 4 }, { "chest", 4 }, { "egg", 4 }, { "hatch", 4 }, { "pet", 3 },
+    { "farm", 5 }, { "harvest", 5 }, { "mine", 4 }, { "attack", 4 }, { "hit", 3 }, { "damage", 3 },
+    { "click", 3 }, { "tap", 3 }, { "earn", 4 }, { "win", 3 }, { "rebirth", 5 }, { "sell", 4 },
+    { "deposit", 3 }, { "withdraw", 3 }, { "upgrade", 3 }, { "train", 3 }, { "auto", 4 },
+    { "idle", 3 }, { "work", 3 }, { "fish", 4 }, { "catch", 4 }, { "fight", 3 }, { "boss", 3 },
+    { "vote", 3 }, { "start", 2 }, { "join", 2 }, { "play", 2 }, { "action", 2 }, { "event", 2 },
+    { "store", 2 }, { "shop", 2 }, { "buy", 1 }, { "spawn", 2 }, { "timer", 2 }, { "boost", 3 },
+    { "power", 3 }, { "speed", 2 }, { "jump", 2 }, { "zone", 2 }, { "leave", 1 }, { "equip", 2 },
+    { "clicked", 3 }, { "gain", 3 }, { "resource", 3 }, { "wood", 3 }, { "crop", 3 }, { "seed", 3 },
+    { "plant", 4 }, { "water", 3 }, { "hatch", 4 }, { "level", 2 }, { "xp", 3 }, { "progress", 2 },
+}
+
+Maker.NEGATIVE = {
+    { "admin", 8 }, { "ban", 8 }, { "kick", 8 }, { "report", 6 }, { "chat", 6 }, { "message", 5 },
+    { "send", 3 }, { "prompt", 6 }, { "purchase", 5 }, { "robux", 6 }, { "trade", 5 }, { "accept", 4 },
+    { "decline", 4 }, { "friend", 5 }, { "guild", 4 }, { "clan", 4 }, { "leaderboard", 5 },
+    { "teleport", 3 }, { "mute", 4 }, { "analytics", 3 }, { "debug", 4 }, { "test", 3 },
+    { "internal", 3 }, { "system", 3 }, { "feedback", 4 }, { "delete", 4 }, { "reset", 2 },
+    { "settings", 3 }, { "config", 3 }, { "error", 3 }, { "ping", 4 }, { "heartbeat", 4 },
+    { "spam", 4 }, { "hack", 4 }, { "exploit", 4 },
+}
+
+function Maker.tokenize(str)
+    local s = tostring(str or "")
+    s = string.gsub(s, "(%l)(%u)", "%1 %2")
+    local tokens = {}
+    for word in string.gmatch(s, "[%a]+") do
+        tokens[#tokens + 1] = string.lower(word)
+    end
+    return tokens
+end
+
+function Maker.wordHas(token, kw)
+    if token == kw then return true end
+    local kl = #kw
+    if #token < kl then return false end
+    if string.sub(token, 1, kl) == kw then return true end
+    if string.sub(token, -kl) == kw then return true end
+    return false
+end
+
+function Maker.scoreItem(item)
+    local tokens = Maker.tokenize(item.path .. " " .. tostring(item.class or ""))
+    local score = 0
+    for _, pair in ipairs(Maker.POSITIVE) do
+        local kw = pair[1]
+        for _, tok in ipairs(tokens) do
+            if Maker.wordHas(tok, kw) then
+                score = score + pair[2]
+                break
+            end
+        end
+    end
+    for _, pair in ipairs(Maker.NEGATIVE) do
+        local kw = pair[1]
+        for _, tok in ipairs(tokens) do
+            if Maker.wordHas(tok, kw) then
+                score = score - pair[2]
+                break
+            end
+        end
+    end
+    if item.class == "RemoteEvent" then
+        score = score + 2
+    elseif item.class == "UnreliableRemoteEvent" then
+        score = score + 1
+    elseif item.class == "BindableEvent" or item.class == "BindableFunction" then
+        score = score - 4
+    end
+    local last = Spy.state.lastByRemote[item.inst]
+    if last then
+        if last.method == "FireServer" or last.method == "InvokeServer" then
+            score = score + 5
+        end
+        if last.complete then
+            score = score + 2
+        end
+    end
+    return score
+end
+
+function Maker.analyze()
+    local remoteItems = Remotes.scan()
+    local scored = {}
+    for _, r in ipairs(remoteItems) do
+        local item = { inst = r.inst, path = r.path, segments = r.segments, class = r.class }
+        item.score = Maker.scoreItem(item)
+        scored[#scored + 1] = item
+    end
+    table.sort(scored, function(a, b)
+        if a.score == b.score then
+            return a.path < b.path
+        end
+        return a.score > b.score
+    end)
+    local pool = {}
+    for _, it in ipairs(scored) do
+        if it.score > 0 and #pool < MAX_MAKER_ROWS then
+            pool[#pool + 1] = it
+        end
+    end
+    if #pool == 0 then
+        for _, it in ipairs(scored) do
+            if (it.class == "RemoteEvent" or it.class == "RemoteFunction") and #pool < MAX_MAKER_ROWS then
+                pool[#pool + 1] = it
+            end
+        end
+    end
+    for i, it in ipairs(pool) do
+        it.selected = i <= MAX_SELECTED_REMOTES
+    end
+    Maker.state.items = pool
+    Maker.state.scanned = true
+    Maker.state.totalRemotes = #remoteItems
+    if Maker.onChanged then
+        pcall(Maker.onChanged)
+    end
+    return #pool, #remoteItems
+end
+
+function Maker.selectedCount()
+    local count = 0
+    for _, it in ipairs(Maker.state.items) do
+        if it.selected then count = count + 1 end
+    end
+    return count
+end
+
+function Maker.toggle(index)
+    local it = Maker.state.items[index]
+    if not it then return false end
+    if it.selected then
+        it.selected = false
+    else
+        if Maker.selectedCount() >= MAX_SELECTED_REMOTES then
+            UI.notify("Selection limit", "Max " .. tostring(MAX_SELECTED_REMOTES) .. " remotes selected", "warn")
+            return false
+        end
+        it.selected = true
+    end
+    if Maker.onChanged then
+        pcall(Maker.onChanged)
+    end
+    return true
+end
+
+function Maker.selectTop()
+    for i, it in ipairs(Maker.state.items) do
+        it.selected = i <= MAX_SELECTED_REMOTES
+    end
+    if Maker.onChanged then
+        pcall(Maker.onChanged)
+    end
+end
+
+function Maker.clearSelection()
+    for _, it in ipairs(Maker.state.items) do
+        it.selected = false
+    end
+    if Maker.onChanged then
+        pcall(Maker.onChanged)
+    end
+end
+
+function Maker.shortLabel(path)
+    local parts = {}
+    for seg in string.gmatch(tostring(path), "[^%.]+") do
+        parts[#parts + 1] = seg
+    end
+    if #parts >= 3 then
+        return parts[#parts - 1] .. "." .. parts[#parts]
+    end
+    return tostring(path)
+end
+
+function Maker.pickMethod(item)
+    local cls = item.class
+    local default
+    if cls == "RemoteFunction" then
+        default = "InvokeServer"
+    elseif cls == "BindableEvent" then
+        default = "Fire"
+    elseif cls == "BindableFunction" then
+        default = "Invoke"
+    else
+        default = "FireServer"
+    end
+    local last = Spy.state.lastByRemote[item.inst]
+    if last and last.method then
+        local valid = false
+        if cls == "RemoteEvent" or cls == "UnreliableRemoteEvent" then
+            valid = (last.method == "FireServer")
+        elseif cls == "RemoteFunction" then
+            valid = (last.method == "InvokeServer")
+        elseif cls == "BindableEvent" then
+            valid = (last.method == "Fire")
+        elseif cls == "BindableFunction" then
+            valid = (last.method == "Invoke")
+        end
+        if valid then
+            local argsSource = ""
+            if last.complete and type(last.argsCode) == "string" then
+                argsSource = last.argsCode
+            end
+            return last.method, argsSource
+        end
+    end
+    return default, ""
+end
+
+Maker.TAIL = [==[
+}
+
+local State = {
+    running = false,
+    entries = {},
+}
+
+local function pack(...)
+    return { n = select("#", ...), ... }
+end
+
+local function resolveRemote(segments)
+    local node = game
+    for _, segment in ipairs(segments) do
+        if not node then return nil end
+        local ok, child = pcall(function()
+            return node:FindFirstChild(segment)
+        end)
+        if not ok or not child then return nil end
+        node = child
+    end
+    return node
+end
+
+local function compileArgs(source)
+    if source == nil or source == "" then
+        return function() return end
+    end
+    if type(loadstring) ~= "function" then
+        return function() return end
+    end
+    local ok, fn = pcall(function()
+        return loadstring("return " .. source)
+    end)
+    if ok and type(fn) == "function" then
+        return fn
+    end
+    return function() return end
+end
+
+for i = 1, #REMOTES do
+    local def = REMOTES[i]
+    local inst = resolveRemote(def.path)
+    if inst then
+        State.entries[#State.entries + 1] = {
+            inst = inst,
+            name = def.name,
+            path = def.path,
+            method = def.method,
+            interval = def.interval or CONFIG.DefaultInterval,
+            enabled = true,
+            argFn = compileArgs(def.argsSource),
+            nextAt = 0,
+        }
+    end
+end
+
+local function new(class, props, parent)
+    local obj = Instance.new(class)
+    if props then
+        for k, v in pairs(props) do
+            obj[k] = v
+        end
+    end
+    if parent then
+        obj.Parent = parent
+    end
+    return obj
+end
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "UltraAutoFarmGui"
+gui.ResetOnSpawn = false
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+local mounted = false
+if type(gethui) == "function" then
+    local ok, h = pcall(gethui)
+    if ok and h then
+        local ok2 = pcall(function() gui.Parent = h end)
+        if ok2 and gui.Parent == h then mounted = true end
+    end
+end
+if not mounted then
+    local ok = pcall(function() gui.Parent = game:GetService("CoreGui") end)
+    if ok and gui.Parent then mounted = true end
+end
+if not mounted then
+    pcall(function() gui.Parent = LocalPlayer:WaitForChild("PlayerGui", 5) end)
+end
+if type(protectgui) == "function" then
+    pcall(protectgui, gui)
+end
+
+local panel = new("Frame", {
+    Name = "UltraAutoFarmPanel",
+    Position = UDim2.new(0, 24, 0, 24),
+    Size = UDim2.new(0, 330, 0, 0),
+    AutomaticSize = Enum.AutomaticSize.Y,
+    BackgroundColor3 = Color3.fromRGB(16, 18, 28),
+    BackgroundTransparency = 0.05,
+    BorderSizePixel = 0,
+}, gui)
+new("UICorner", { CornerRadius = UDim.new(0, 14) }, panel)
+new("UIStroke", { Color = Color3.fromRGB(255, 255, 255), Transparency = 0.82, Thickness = 1 }, panel)
+new("UIPadding", {
+    PaddingTop = UDim.new(0, 12),
+    PaddingBottom = UDim.new(0, 12),
+    PaddingLeft = UDim.new(0, 12),
+    PaddingRight = UDim.new(0, 12),
+}, panel)
+new("UIListLayout", {
+    Padding = UDim.new(0, 6),
+    SortOrder = Enum.SortOrder.LayoutOrder,
+}, panel)
+
+local header = new("Frame", {
+    Size = UDim2.new(1, 0, 0, 34),
+    BackgroundTransparency = 1,
+    LayoutOrder = 1,
+}, panel)
+new("TextLabel", {
+    Text = "Ultra Auto Farm",
+    Font = Enum.Font.GothamBold,
+    TextSize = 15,
+    TextColor3 = Color3.fromRGB(240, 244, 255),
+    TextXAlignment = Enum.TextXAlignment.Left,
+    BackgroundTransparency = 1,
+    Position = UDim2.new(0, 0, 0, 0),
+    Size = UDim2.new(1, 0, 0, 18),
+}, header)
+new("TextLabel", {
+    Text = "generated by Ultra Dumper v]==] .. SCRIPT_VERSION .. [==[ - drag header to move",
+    Font = Enum.Font.Gotham,
+    TextSize = 10,
+    TextColor3 = Color3.fromRGB(150, 160, 185),
+    TextXAlignment = Enum.TextXAlignment.Left,
+    BackgroundTransparency = 1,
+    Position = UDim2.new(0, 0, 0, 18),
+    Size = UDim2.new(1, 0, 0, 14),
+}, header)
+
+local controlRow = new("Frame", {
+    Size = UDim2.new(1, 0, 0, 32),
+    BackgroundTransparency = 1,
+    LayoutOrder = 2,
+}, panel)
+
+local masterBtn = new("TextButton", {
+    Text = "START",
+    Font = Enum.Font.GothamBold,
+    TextSize = 13,
+    TextColor3 = Color3.fromRGB(240, 244, 255),
+    BackgroundColor3 = Color3.fromRGB(40, 150, 100),
+    BorderSizePixel = 0,
+    AutoButtonColor = true,
+    Size = UDim2.new(0, 92, 1, 0),
+}, controlRow)
+new("UICorner", { CornerRadius = UDim.new(0, 8) }, masterBtn)
+
+local statusLabel = new("TextLabel", {
+    Text = "Stopped",
+    Font = Enum.Font.Gotham,
+    TextSize = 11,
+    TextColor3 = Color3.fromRGB(170, 180, 205),
+    TextXAlignment = Enum.TextXAlignment.Right,
+    BackgroundTransparency = 1,
+    Position = UDim2.new(0, 100, 0, 0),
+    Size = UDim2.new(1, -100, 1, 0),
+}, controlRow)
+
+local rowsHeight = 24
+if #State.entries > 0 then
+    rowsHeight = math.min(#State.entries, 8) * 36
+end
+
+local rows = new("ScrollingFrame", {
+    Size = UDim2.new(1, 0, 0, rowsHeight),
+    BackgroundTransparency = 1,
+    BorderSizePixel = 0,
+    ScrollBarThickness = 3,
+    CanvasSize = UDim2.new(0, 0, 0, 0),
+    AutomaticCanvasSize = Enum.AutomaticSize.Y,
+    LayoutOrder = 3,
+}, panel)
+new("UIListLayout", {
+    Padding = UDim.new(0, 4),
+    SortOrder = Enum.SortOrder.LayoutOrder,
+}, rows)
+
+if #State.entries == 0 then
+    new("TextLabel", {
+        Text = "No remotes resolved - re-run Ultra Dumper and regenerate.",
+        Font = Enum.Font.Gotham,
+        TextSize = 11,
+        TextColor3 = Color3.fromRGB(150, 160, 185),
+        TextWrapped = true,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        BackgroundTransparency = 1,
+        Size = UDim2.new(1, 0, 0, 24),
+    }, rows)
+end
+
+for i, e in ipairs(State.entries) do
+    local row = new("Frame", {
+        Size = UDim2.new(1, 0, 0, 32),
+        BackgroundColor3 = Color3.fromRGB(30, 34, 50),
+        BackgroundTransparency = 0.25,
+        BorderSizePixel = 0,
+        LayoutOrder = i,
+    }, rows)
+    new("UICorner", { CornerRadius = UDim.new(0, 8) }, row)
+
+    local enabledBtn = new("TextButton", {
+        Text = "ON",
+        Font = Enum.Font.GothamBold,
+        TextSize = 11,
+        TextColor3 = Color3.fromRGB(240, 244, 255),
+        BackgroundColor3 = Color3.fromRGB(40, 150, 100),
+        BorderSizePixel = 0,
+        AutoButtonColor = true,
+        AnchorPoint = Vector2.new(0, 0.5),
+        Position = UDim2.new(0, 6, 0.5, 0),
+        Size = UDim2.new(0, 40, 0, 20),
+    }, row)
+    new("UICorner", { CornerRadius = UDim.new(0, 6) }, enabledBtn)
+
+    new("TextLabel", {
+        Text = e.name,
+        Font = Enum.Font.Gotham,
+        TextSize = 12,
+        TextColor3 = Color3.fromRGB(235, 240, 250),
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+        BackgroundTransparency = 1,
+        Position = UDim2.new(0, 54, 0, 2),
+        Size = UDim2.new(1, -150, 0, 14),
+    }, row)
+
+    local metaLabel = new("TextLabel", {
+        Text = "",
+        Font = Enum.Font.Gotham,
+        TextSize = 10,
+        TextColor3 = Color3.fromRGB(150, 160, 185),
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+        BackgroundTransparency = 1,
+        Position = UDim2.new(0, 54, 0, 16),
+        Size = UDim2.new(1, -150, 0, 12),
+    }, row)
+
+    local minusBtn = new("TextButton", {
+        Text = "-",
+        Font = Enum.Font.GothamBold,
+        TextSize = 13,
+        TextColor3 = Color3.fromRGB(230, 236, 250),
+        BackgroundColor3 = Color3.fromRGB(60, 68, 92),
+        BorderSizePixel = 0,
+        AutoButtonColor = true,
+        AnchorPoint = Vector2.new(0, 0.5),
+        Position = UDim2.new(1, -80, 0.5, 0),
+        Size = UDim2.new(0, 22, 0, 20),
+    }, row)
+    new("UICorner", { CornerRadius = UDim.new(0, 6) }, minusBtn)
+
+    local plusBtn = new("TextButton", {
+        Text = "+",
+        Font = Enum.Font.GothamBold,
+        TextSize = 13,
+        TextColor3 = Color3.fromRGB(230, 236, 250),
+        BackgroundColor3 = Color3.fromRGB(60, 68, 92),
+        BorderSizePixel = 0,
+        AutoButtonColor = true,
+        AnchorPoint = Vector2.new(0, 0.5),
+        Position = UDim2.new(1, -28, 0.5, 0),
+        Size = UDim2.new(0, 22, 0, 20),
+    }, row)
+    new("UICorner", { CornerRadius = UDim.new(0, 6) }, plusBtn)
+
+    local function paintRow()
+        enabledBtn.Text = e.enabled and "ON" or "OFF"
+        enabledBtn.BackgroundColor3 = e.enabled and Color3.fromRGB(40, 150, 100) or Color3.fromRGB(70, 75, 95)
+        metaLabel.Text = string.format("%s  %.2fs", e.method, e.interval)
+    end
+    enabledBtn.MouseButton1Click:Connect(function()
+        e.enabled = not e.enabled
+        paintRow()
+    end)
+    minusBtn.MouseButton1Click:Connect(function()
+        e.interval = math.max(CONFIG.MinInterval, e.interval - 0.1)
+        paintRow()
+    end)
+    plusBtn.MouseButton1Click:Connect(function()
+        e.interval = math.min(CONFIG.MaxInterval, e.interval + 0.1)
+        paintRow()
+    end)
+    paintRow()
+end
+
+local function refreshMaster()
+    if State.running then
+        masterBtn.Text = "STOP"
+        masterBtn.BackgroundColor3 = Color3.fromRGB(190, 60, 70)
+        statusLabel.Text = string.format("Running - %d remotes", #State.entries)
+    else
+        masterBtn.Text = "START"
+        masterBtn.BackgroundColor3 = Color3.fromRGB(40, 150, 100)
+        statusLabel.Text = string.format("Stopped - %d remotes loaded", #State.entries)
+    end
+end
+
+masterBtn.MouseButton1Click:Connect(function()
+    State.running = not State.running
+    if State.running then
+        local now = os.clock()
+        for i = 1, #State.entries do
+            State.entries[i].nextAt = now + (i - 1) * 0.05
+        end
+    end
+    refreshMaster()
+end)
+
+local function fireEntry(e)
+    local args = pack(e.argFn())
+    local method = e.method
+    if method == "InvokeServer" then
+        e.inst:InvokeServer(unpack(args, 1, args.n))
+    elseif method == "Fire" then
+        e.inst:Fire(unpack(args, 1, args.n))
+    elseif method == "Invoke" then
+        e.inst:Invoke(unpack(args, 1, args.n))
+    else
+        e.inst:FireServer(unpack(args, 1, args.n))
+    end
+end
+
+task.spawn(function()
+    while gui.Parent ~= nil do
+        if State.running then
+            local now = os.clock()
+            for i = 1, #State.entries do
+                local e = State.entries[i]
+                if e.enabled and now >= e.nextAt then
+                    e.nextAt = now + e.interval
+                    pcall(fireEntry, e)
+                end
+            end
+        end
+        task.wait(CONFIG.TickRate)
+    end
+end)
+
+if CONFIG.StartEnabled and #State.entries > 0 then
+    State.running = true
+    local now = os.clock()
+    for i = 1, #State.entries do
+        State.entries[i].nextAt = now + (i - 1) * 0.05
+    end
+end
+refreshMaster()
+
+local dragging = false
+local dragStart = nil
+local startPos = nil
+header.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = true
+        dragStart = input.Position
+        startPos = panel.Position
+    end
+end)
+UserInputService.InputChanged:Connect(function(input)
+    if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+        local delta = input.Position - dragStart
+        panel.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+    end
+end)
+UserInputService.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = false
+    end
+end)
+]==]
+
+Maker.HEAD = [==[
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local LocalPlayer = Players.LocalPlayer
+local unpack = table.unpack or unpack
+
+local CONFIG = {
+    DefaultInterval = 1.0,
+    MinInterval = 0.1,
+    MaxInterval = 30.0,
+    TickRate = 0.05,
+    StartEnabled = false,
+}
+
+local REMOTES = {
+]==]
+
+function Maker.buildScript(entries)
+    local parts = {}
+    parts[#parts + 1] = "--[[\n"
+    parts[#parts + 1] = "    Ultra Auto Farm - generated by Ultra Dumper v" .. SCRIPT_VERSION .. "\n"
+    parts[#parts + 1] = "    Place: " .. T.placeId() .. "\n"
+    parts[#parts + 1] = "    Generated: " .. T.timestamp() .. "\n"
+    parts[#parts + 1] = "    Entries: " .. tostring(#entries) .. "\n"
+    parts[#parts + 1] = "    Starts STOPPED. Press START on the panel to run, per-remote ON/OFF and -/+ interval.\n"
+    parts[#parts + 1] = "    When remote spy captured a call, the last args are replayed on every fire.\n"
+    parts[#parts + 1] = "]]\n"
+    parts[#parts + 1] = Maker.HEAD
+    for i = 1, #entries do
+        local e = entries[i]
+        local method, argsSource = Maker.pickMethod(e)
+        local interval = 0.9 + ((i * 7) % 5) * 0.1
+        local line = "    { name = " .. T.luaQuote(Maker.shortLabel(e.path))
+            .. ", path = " .. T.luaValue(e.segments or {}, 0, {})
+            .. ", method = " .. T.luaQuote(method)
+            .. ", interval = " .. string.format("%.2f", interval)
+            .. ", argsSource = " .. T.luaQuote(argsSource)
+            .. " },"
+        parts[#parts + 1] = line .. "\n"
+    end
+    parts[#parts + 1] = Maker.TAIL
+    return table.concat(parts)
+end
+
+function Maker.generate()
+    local selected = {}
+    for _, it in ipairs(Maker.state.items) do
+        if it.selected then
+            selected[#selected + 1] = it
+        end
+    end
+    while #selected > MAX_SELECTED_REMOTES do
+        table.remove(selected)
+    end
+    if #selected == 0 then
+        UI.notify("Nothing selected", "Run Analyze first, then tick at least one remote", "warn")
+        return false
+    end
+    local code = Maker.buildScript(selected)
+    Maker.state.generated = true
+    Maker.state.generatedCode = code
+    Maker.state.preview = string.sub(code, 1, MAX_PREVIEW)
+    local saved, saveErr = false, nil
+    if FS.canWrite() then
+        FS.ensureFolder(FS.placeFolder())
+        saved, saveErr = FS.writeFile(FS.placeFolder() .. "/autofarm_generated.lua", code)
+    end
+    local copied = false
+    if type(setclipboard) == "function" then
+        local okC = pcall(setclipboard, code)
+        copied = okC
+    end
+    Dump.logLine(string.format("[maker] generated %d remotes, %d bytes, saved=%s copied=%s%s",
+        #selected, #code, tostring(saved), tostring(copied), saved and "" or (" (" .. tostring(saveErr or "no writefile") .. ")")))
+    UI.notify("Auto farm generated",
+        string.format("%d remotes | %s | %s", #selected, saved and "saved to autofarm_generated.lua" or "not saved", copied and "copied" or "clipboard failed"),
+        "ok")
+    if Maker.onGenerated then
+        pcall(Maker.onGenerated)
+    end
+    return true
+end
+
+
+-- ---------------------------------------------------------------- UI core
+
+UI.THEME = {
+    bg = Color3.fromRGB(14, 16, 24),
+    panel = Color3.fromRGB(20, 24, 36),
+    panel2 = Color3.fromRGB(32, 38, 56),
+    text = Color3.fromRGB(236, 240, 250),
+    muted = Color3.fromRGB(150, 160, 185),
+    accent = Color3.fromRGB(104, 160, 255),
+    accent2 = Color3.fromRGB(150, 120, 255),
+    good = Color3.fromRGB(74, 222, 128),
+    warn = Color3.fromRGB(251, 191, 36),
+    bad = Color3.fromRGB(248, 113, 113),
+}
+
+UI.connections = {}
+UI.pages = {}
+UI.pageHooks = {}
+UI.tabButtons = {}
+UI.activeTab = nil
+UI.visible = true
+UI.logLines = {}
+UI.logBox = nil
+
+function UI.track(conn)
+    UI.connections[#UI.connections + 1] = conn
+    return conn
+end
+
+function UI.new(class, props, children)
+    local inst = Instance.new(class)
+    if props then
+        for k, v in pairs(props) do
+            if k ~= "Parent" then
+                inst[k] = v
+            end
+        end
+    end
+    if children then
+        for _, child in ipairs(children) do
+            child.Parent = inst
+        end
+    end
+    if props and props.Parent then
+        inst.Parent = props.Parent
+    end
+    return inst
+end
+
+function UI.corner(inst, radius)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, radius or 8)
+    c.Parent = inst
+    return c
+end
+
+function UI.stroke(inst, color, thickness, transparency)
+    local s = Instance.new("UIStroke")
+    s.Color = color or UI.THEME.stroke or Color3.new(1, 1, 1)
+    s.Thickness = thickness or 1
+    s.Transparency = transparency or 0.85
+    s.Parent = inst
+    return s
+end
+
+function UI.pad(inst, l, r, t, b)
+    local p = Instance.new("UIPadding")
+    p.PaddingLeft = UDim.new(0, l)
+    p.PaddingRight = UDim.new(0, r)
+    p.PaddingTop = UDim.new(0, t)
+    p.PaddingBottom = UDim.new(0, b)
+    p.Parent = inst
+    return p
+end
+
+function UI.list(inst, gap, order)
+    local lay = Instance.new("UIListLayout")
+    lay.Padding = UDim.new(0, gap or 4)
+    lay.SortOrder = order or Enum.SortOrder.LayoutOrder
+    lay.Parent = inst
+    return lay
+end
+
+function UI.label(parent, text, position, size, opts)
+    opts = opts or {}
+    local lbl = UI.new("TextLabel", {
+        Text = tostring(text),
+        Font = opts.bold and Enum.Font.GothamBold or (opts.mono and Enum.Font.Code or Enum.Font.Gotham),
+        TextSize = opts.textSize or 13,
+        TextColor3 = opts.color or UI.THEME.text,
+        TextXAlignment = opts.align or Enum.TextXAlignment.Left,
+        TextYAlignment = opts.valign or Enum.TextYAlignment.Center,
+        TextWrapped = opts.wrap == true,
+        TextTruncate = opts.truncate or Enum.TextTruncate.None,
+        BackgroundTransparency = opts.bgTransparency or 1,
+        BackgroundColor3 = opts.bg or UI.THEME.panel,
+        BorderSizePixel = 0,
+        Position = position or UDim2.new(0, 0, 0, 0),
+        Size = size or UDim2.new(1, 0, 0, 20),
+        LayoutOrder = opts.order or opts.LayoutOrder or 0,
+        AutomaticSize = (opts.autoY and Enum.AutomaticSize.Y) or Enum.AutomaticSize.None,
+        ZIndex = opts.zIndex or 3,
+        Parent = parent,
+    })
+    return lbl
+end
+
+function UI.button(parent, text, position, size, opts)
+    opts = opts or {}
+    local btn = UI.new("TextButton", {
+        Text = tostring(text),
+        Font = opts.bold and Enum.Font.GothamBold or Enum.Font.GothamMedium,
+        TextSize = opts.textSize or 13,
+        TextColor3 = opts.textColor or UI.THEME.text,
+        BackgroundColor3 = opts.bg or UI.THEME.panel2,
+        BackgroundTransparency = opts.transparency or 0.12,
+        BorderSizePixel = 0,
+        AutoButtonColor = true,
+        Position = position or UDim2.new(0, 0, 0, 0),
+        Size = size or UDim2.new(0, 100, 0, 30),
+        AnchorPoint = opts.anchor or Vector2.new(0, 0),
+        ZIndex = opts.zIndex or 3,
+        Parent = parent,
+    })
+    UI.corner(btn, opts.radius or 8)
+    UI.stroke(btn, opts.strokeColor or Color3.new(1, 1, 1), 1, opts.strokeTransparency or 0.88)
+    if opts.onClick then
+        btn.MouseButton1Click:Connect(opts.onClick)
+    end
+    return btn
+end
+
+function UI.textBox(parent, placeholder, position, size, opts)
+    opts = opts or {}
+    local box = UI.new("TextBox", {
+        Text = opts.text or "",
+        PlaceholderText = placeholder or "",
+        PlaceholderColor3 = UI.THEME.muted,
+        Font = opts.mono and Enum.Font.Code or Enum.Font.Gotham,
+        TextSize = opts.textSize or 13,
+        TextColor3 = UI.THEME.text,
+        BackgroundColor3 = UI.THEME.panel2,
+        BackgroundTransparency = 0.15,
+        BorderSizePixel = 0,
+        ClearTextOnFocus = false,
+        TextEditable = opts.editable ~= false,
+        TextXAlignment = opts.align or Enum.TextXAlignment.Left,
+        Position = position or UDim2.new(0, 0, 0, 0),
+        Size = size or UDim2.new(0, 140, 0, 30),
+        ZIndex = opts.zIndex or 3,
+        Parent = parent,
+    })
+    UI.corner(box, 8)
+    UI.stroke(box, Color3.new(1, 1, 1), 1, 0.88)
+    if opts.onSubmit then
+        box.FocusLost:Connect(function(enterPressed)
+            opts.onSubmit(box.Text, enterPressed)
+        end)
+    end
+    return box
+end
+
+function UI.scroll(parent, position, size, opts)
+    opts = opts or {}
+    local sf = UI.new("ScrollingFrame", {
+        BackgroundColor3 = UI.THEME.panel,
+        BackgroundTransparency = opts.transparency or 0.3,
+        BorderSizePixel = 0,
+        Position = position or UDim2.new(0, 0, 0, 0),
+        Size = size or UDim2.new(1, 0, 1, 0),
+        CanvasSize = UDim2.new(0, 0, 0, 0),
+        AutomaticCanvasSize = Enum.AutomaticSize.Y,
+        ScrollingDirection = Enum.ScrollingDirection.Y,
+        ScrollBarThickness = 4,
+        ScrollBarImageColor3 = UI.THEME.accent,
+        ZIndex = opts.zIndex or 3,
+        Parent = parent,
+    })
+    UI.corner(sf, 10)
+    UI.stroke(sf, Color3.new(1, 1, 1), 1, 0.9)
+    UI.pad(sf, 8, 8, 8, 8)
+    UI.list(sf, opts.gap or 4)
+    return sf
+end
+
+function UI.clearScroll(sf)
+    for _, child in ipairs(sf:GetChildren()) do
+        if not child:IsA("UIListLayout") and not child:IsA("UIPadding") then
+            child:Destroy()
+        end
+    end
+end
+
+function UI.row(parent, height, order)
+    local row = UI.new("Frame", {
+        BackgroundColor3 = UI.THEME.panel2,
+        BackgroundTransparency = 0.5,
+        BorderSizePixel = 0,
+        Size = UDim2.new(1, 0, 0, height or 28),
+        LayoutOrder = order or 0,
+        ZIndex = 3,
+        Parent = parent,
+    })
+    UI.corner(row, 7)
+    return row
+end
+
+function UI.textView(parent, position, size)
+    local sf = UI.scroll(parent, position, size, { gap = 0 })
+    local box = UI.new("TextBox", {
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        Text = "",
+        PlaceholderText = "",
+        Font = Enum.Font.Code,
+        TextSize = 12,
+        TextColor3 = UI.THEME.text,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Top,
+        TextWrapped = true,
+        TextEditable = false,
+        ClearTextOnFocus = false,
+        MultiLine = true,
+        Size = UDim2.new(1, 0, 0, 0),
+        AutomaticSize = Enum.AutomaticSize.Y,
+        LayoutOrder = 1,
+        ZIndex = 3,
+        Parent = sf,
+    })
+    local view = { frame = sf, box = box }
+    function view.set(text)
+        local s = tostring(text or "")
+        if #s > MAX_PREVIEW then
+            s = string.sub(s, 1, MAX_PREVIEW) .. "\n\n-- [[Ultra Dumper: preview truncated at " .. tostring(MAX_PREVIEW) .. " chars]]"
+        end
+        box.Text = s
+        sf.CanvasPosition = Vector2.new(0, 0)
+    end
+    return view
+end
+
+function UI.notify(title, desc, kind)
+    local color = UI.THEME.accent
+    if kind == "ok" then
+        color = UI.THEME.good
+    elseif kind == "warn" then
+        color = UI.THEME.warn
+    elseif kind == "error" then
+        color = UI.THEME.bad
+    end
+    if not UI.toastHolder or not UI.toastHolder.Parent then
+        return
+    end
+    local toast = UI.new("Frame", {
+        BackgroundColor3 = UI.THEME.panel,
+        BackgroundTransparency = 0.08,
+        BorderSizePixel = 0,
+        Size = UDim2.new(1, 0, 0, 54),
+        LayoutOrder = (UI.toastOrder or 0) + 1,
+        ZIndex = 20,
+        Parent = UI.toastHolder,
+    })
+    UI.toastOrder = (UI.toastOrder or 0) + 1
+    UI.corner(toast, 10)
+    UI.stroke(toast, Color3.new(1, 1, 1), 1, 0.86)
+    local bar = UI.new("Frame", {
+        BackgroundColor3 = color,
+        BorderSizePixel = 0,
+        Size = UDim2.new(0, 3, 1, -14),
+        Position = UDim2.new(0, 8, 0, 7),
+        ZIndex = 21,
+        Parent = toast,
+    })
+    UI.corner(bar, 2)
+    UI.label(toast, tostring(title or ""), UDim2.new(0, 18, 0, 7), UDim2.new(1, -26, 0, 18), {
+        bold = true,
+        textSize = 13,
+        truncate = Enum.TextTruncate.AtEnd,
+        zIndex = 21,
+    })
+    UI.label(toast, tostring(desc or ""), UDim2.new(0, 18, 0, 25), UDim2.new(1, -26, 0, 22), {
+        textSize = 11,
+        color = UI.THEME.muted,
+        truncate = Enum.TextTruncate.AtEnd,
+        zIndex = 21,
+    })
+    task.delay(4.2, function()
+        if toast and toast.Parent then
+            toast:Destroy()
+        end
+    end)
+end
+
+function UI.setStatus(text)
+    if UI.statusLabel then
+        UI.statusLabel.Text = tostring(text or "")
+    end
+end
+
+function UI.pushLog(line)
+    UI.logLines[#UI.logLines + 1] = tostring(line)
+    while #UI.logLines > 250 do
+        table.remove(UI.logLines, 1)
+    end
+    if UI.logBox then
+        UI.logBox.Text = table.concat(UI.logLines, "\n")
+    end
+end
+
+function UI.showPage(name)
+    UI.activeTab = name
+    for tabName, page in pairs(UI.pages) do
+        page.Visible = (tabName == name)
+    end
+    for tabName, btn in pairs(UI.tabButtons) do
+        local active = (tabName == name)
+        btn.BackgroundTransparency = active and 0.68 or 1
+        btn.BackgroundColor3 = UI.THEME.accent
+        btn.TextColor3 = active and UI.THEME.text or UI.THEME.muted
+        btn.Font = active and Enum.Font.GothamBold or Enum.Font.GothamMedium
+        local bar = btn:FindFirstChild("ActiveBar")
+        if bar then
+            bar.Visible = active
+        end
+    end
+    local hook = UI.pageHooks[name]
+    if hook then
+        pcall(hook)
+    end
+end
+
+function UI.toggle(force)
+    local want = force
+    if want == nil then
+        want = not UI.visible
+    end
+    UI.visible = want
+    if UI.main then
+        UI.main.Visible = want
+    end
+    if UI.shadow then
+        UI.shadow.Visible = want
+    end
+    if UI.floatBtn then
+        UI.floatBtn.Visible = not want
+    end
+end
+
+function UI.makePage(name)
+    local page = UI.new("Frame", {
+        Name = "Page_" .. name,
+        BackgroundTransparency = 1,
+        Size = UDim2.new(1, 0, 1, 0),
+        Visible = false,
+        ZIndex = 2,
+        Parent = UI.content,
+    })
+    UI.pages[name] = page
+    return page
+end
+
+function UI.addTabButton(name, glyph)
+    local order = 0
+    for _ in pairs(UI.tabButtons) do
+        order = order + 1
+    end
+    local btn = UI.button(UI.sidebar, glyph .. "  " .. name, UDim2.new(0, 0, 0, 0), UDim2.new(1, 0, 0, 34), {
+        bold = false,
+        onClick = function()
+            UI.showPage(name)
+        end,
+    })
+    btn.LayoutOrder = order
+    btn.TextXAlignment = Enum.TextXAlignment.Left
+    UI.pad(btn, 12, 6, 0, 0)
+    local bar = UI.new("Frame", {
+        Name = "ActiveBar",
+        BackgroundColor3 = UI.THEME.accent,
+        BorderSizePixel = 0,
+        Size = UDim2.new(0, 3, 1, -12),
+        Position = UDim2.new(0, 0, 0, 6),
+        Visible = false,
+        ZIndex = 5,
+        Parent = btn,
+    })
+    UI.corner(bar, 2)
+    UI.tabButtons[name] = btn
+    return btn
+end
+
+function UI.build()
+    local THEME = UI.THEME
+    local screen = UI.new("ScreenGui", {
+        Name = "UltraDumperGui",
+        ResetOnSpawn = false,
+        IgnoreGuiInset = true,
+        ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+        DisplayOrder = 500,
+    })
+    local mounted = false
+    if type(gethui) == "function" then
+        local ok, h = pcall(gethui)
+        if ok and h then
+            local ok2 = pcall(function() screen.Parent = h end)
+            if ok2 and screen.Parent == h then mounted = true end
+        end
+    end
+    if not mounted then
+        local ok = pcall(function() screen.Parent = game:GetService("CoreGui") end)
+        if ok and screen.Parent then mounted = true end
+    end
+    if not mounted then
+        local ok = pcall(function() screen.Parent = LOCAL_PLAYER:WaitForChild("PlayerGui", 5) end)
+        if ok and screen.Parent then mounted = true end
+    end
+    if type(protectgui) == "function" then
+        pcall(protectgui, screen)
+    end
+    UI.screen = screen
+
+    local W, H = 900, 580
+
+    local shadow = UI.new("Frame", {
+        Name = "Shadow",
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.new(0.5, 5, 0.5, 7),
+        Size = UDim2.fromOffset(W + 10, H + 12),
+        BackgroundColor3 = Color3.new(0, 0, 0),
+        BackgroundTransparency = 0.45,
+        BorderSizePixel = 0,
+        ZIndex = 1,
+        Parent = screen,
+    })
+    UI.corner(shadow, 20)
+    UI.shadow = shadow
+
+    local main = UI.new("Frame", {
+        Name = "Main",
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.new(0.5, 0, 0.5, 0),
+        Size = UDim2.fromOffset(W, H),
+        BackgroundColor3 = THEME.bg,
+        BackgroundTransparency = 0.04,
+        BorderSizePixel = 0,
+        ClipsDescendants = false,
+        ZIndex = 2,
+        Parent = screen,
+    })
+    UI.corner(main, 16)
+    UI.stroke(main, Color3.new(1, 1, 1), 1, 0.82)
+    UI.main = main
+
+    -- header
+    local header = UI.new("Frame", {
+        Name = "Header",
+        BackgroundTransparency = 1,
+        Position = UDim2.new(0, 0, 0, 0),
+        Size = UDim2.new(1, 0, 0, 54),
+        ZIndex = 3,
+        Parent = main,
+    })
+    local title = UI.label(header, "Ultra Dumper", UDim2.new(0, 18, 0, 9), UDim2.new(0, 300, 0, 22), {
+        bold = true,
+        textSize = 18,
+    })
+    UI.label(header, "v" .. SCRIPT_VERSION .. "  -  explorer  /  script dumper  /  remote spy  /  auto farm maker",
+        UDim2.new(0, 18, 0, 30), UDim2.new(0, 520, 0, 16), {
+            textSize = 11,
+            color = THEME.muted,
+        })
+    local minBtn = UI.button(header, "-", UDim2.new(1, -76, 0, 12), UDim2.fromOffset(28, 28), {
+        textSize = 15,
+        bold = true,
+        onClick = function()
+            UI.toggle(false)
+        end,
+    })
+    local closeBtn = UI.button(header, "x", UDim2.new(1, -42, 0, 12), UDim2.fromOffset(28, 28), {
+        textSize = 13,
+        bold = true,
+        bg = Color3.fromRGB(120, 40, 48),
+        onClick = function()
+            if UI.onClose then UI.onClose() end
+        end,
+    })
+    UI.new("Frame", {
+        BackgroundColor3 = Color3.new(1, 1, 1),
+        BackgroundTransparency = 0.9,
+        BorderSizePixel = 0,
+        Position = UDim2.new(0, 14, 0, 53),
+        Size = UDim2.new(1, -28, 0, 1),
+        ZIndex = 3,
+        Parent = main,
+    })
+
+    -- sidebar
+    local sidebar = UI.new("Frame", {
+        Name = "Sidebar",
+        BackgroundColor3 = THEME.panel,
+        BackgroundTransparency = 0.35,
+        BorderSizePixel = 0,
+        Position = UDim2.new(0, 12, 0, 62),
+        Size = UDim2.fromOffset(146, H - 62 - 40),
+        ZIndex = 3,
+        Parent = main,
+    })
+    UI.corner(sidebar, 12)
+    UI.stroke(sidebar, Color3.new(1, 1, 1), 1, 0.9)
+    UI.pad(sidebar, 8, 8, 10, 10)
+    UI.list(sidebar, 4)
+    UI.sidebar = sidebar
+    UI.addTabButton("Explorer", ">")
+    UI.addTabButton("Scripts", "=")
+    UI.addTabButton("Remotes", "<>")
+    UI.addTabButton("Auto Maker", "*")
+    UI.addTabButton("Dump", "v")
+    UI.addTabButton("Settings", "#")
+
+    -- content
+    local content = UI.new("Frame", {
+        Name = "Content",
+        BackgroundTransparency = 1,
+        Position = UDim2.new(0, 170, 0, 62),
+        Size = UDim2.new(1, -182, 1, -102),
+        ZIndex = 2,
+        Parent = main,
+    })
+    UI.content = content
+
+    -- status bar
+    local status = UI.label(main, "Ready", UDim2.new(0, 18, 1, -30), UDim2.new(0, 420, 0, 20), {
+        textSize = 11,
+        color = THEME.muted,
+        truncate = Enum.TextTruncate.AtEnd,
+    })
+    UI.statusLabel = status
+    local capsShort = string.format("writefile %s   decompile %s   spy %s",
+        Cap.has("writefile") and "yes" or "no",
+        Cap.has("decompile") and "yes" or "no",
+        (Cap.has("hookmetamethod") and Cap.has("getnamecallmethod")) and "yes" or "no")
+    UI.label(main, capsShort, UDim2.new(1, -18, 1, -30), UDim2.new(0, 300, 0, 20), {
+        textSize = 11,
+        color = THEME.muted,
+        align = Enum.TextXAlignment.Right,
+    })
+
+    -- toasts
+    local toastHolder = UI.new("Frame", {
+        Name = "Toasts",
+        AnchorPoint = Vector2.new(1, 0),
+        Position = UDim2.new(1, 0, 0, 0),
+        Size = UDim2.fromOffset(290, 0),
+        AutomaticSize = Enum.AutomaticSize.Y,
+        BackgroundTransparency = 1,
+        ZIndex = 19,
+        Parent = screen,
+    })
+    UI.toastHolder = toastHolder
+    UI.list(toastHolder, 6)
+
+    -- floating button
+    local floatBtn = UI.new("TextButton", {
+        Name = "FloatBtn",
+        Text = "UD",
+        Font = Enum.Font.GothamBold,
+        TextSize = 14,
+        TextColor3 = THEME.text,
+        BackgroundColor3 = THEME.accent,
+        BackgroundTransparency = 0.05,
+        BorderSizePixel = 0,
+        AutoButtonColor = false,
+        Position = UDim2.new(0, 18, 0, 18),
+        Size = UDim2.fromOffset(48, 48),
+        Visible = false,
+        ZIndex = 30,
+        Parent = screen,
+    })
+    UI.corner(floatBtn, 24)
+    UI.stroke(floatBtn, Color3.new(1, 1, 1), 1, 0.7)
+    UI.floatBtn = floatBtn
+
+    local floatDrag = { active = false, moved = false, btnStart = nil, pointerStart = nil }
+    UI.track(floatBtn.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            floatDrag.active = true
+            floatDrag.moved = false
+            floatDrag.btnStart = floatBtn.Position
+            floatDrag.pointerStart = input.Position
+        end
+    end))
+    UI.track(UserInputService.InputChanged:Connect(function(input)
+        if not floatDrag.active then return end
+        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+            local delta = input.Position - floatDrag.pointerStart
+            if math.abs(delta.X) + math.abs(delta.Y) > 6 then
+                floatDrag.moved = true
+            end
+            floatBtn.Position = UDim2.new(floatDrag.btnStart.X.Scale, floatDrag.btnStart.X.Offset + delta.X,
+                floatDrag.btnStart.Y.Scale, floatDrag.btnStart.Y.Offset + delta.Y)
+        end
+    end))
+    UI.track(UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            floatDrag.active = false
+        end
+    end))
+    UI.track(floatBtn.MouseButton1Click:Connect(function()
+        if floatDrag.moved then
+            floatDrag.moved = false
+            return
+        end
+        UI.toggle(true)
+    end))
+
+    -- window drag
+    local winDrag = { active = false, startPos = nil, pointerStart = nil }
+    UI.track(header.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            winDrag.active = true
+            winDrag.startPos = main.Position
+            winDrag.pointerStart = input.Position
+        end
+    end))
+    UI.track(UserInputService.InputChanged:Connect(function(input)
+        if not winDrag.active then return end
+        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+            local delta = input.Position - winDrag.pointerStart
+            local newPos = UDim2.new(winDrag.startPos.X.Scale, winDrag.startPos.X.Offset + delta.X,
+                winDrag.startPos.Y.Scale, winDrag.startPos.Y.Offset + delta.Y)
+            main.Position = newPos
+            shadow.Position = UDim2.new(newPos.X.Scale, newPos.X.Offset + 5, newPos.Y.Scale, newPos.Y.Offset + 7)
+        end
+    end))
+    UI.track(UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            winDrag.active = false
+        end
+    end))
+
+    -- pages
+    local pages = {
+        { "Explorer", Explorer.build },
+        { "Scripts", Scripts.buildUI },
+        { "Remotes", Remotes.buildUI },
+        { "Auto Maker", Maker.buildUI },
+        { "Dump", Dump.buildUI },
+        { "Settings", UI.buildSettings },
+    }
+    for _, entry in ipairs(pages) do
+        local page = UI.makePage(entry[1])
+        local ok, err = pcall(entry[2], page)
+        if not ok then
+            warn("[UltraDumper] page " .. entry[1] .. " failed: " .. tostring(err))
+        end
+    end
+    UI.showPage("Explorer")
+    UI.notify("Ultra Dumper v" .. SCRIPT_VERSION, "RightShift toggles - " .. T.executorName(), "ok")
+end
+
+
+-- ---------------------------------------------------------------- explorer
+
+Explorer.state = {
+    selected = nil,
+    expanded = {},
+    childCache = {},
+    rowsScroll = nil,
+    inspectorScroll = nil,
+    pathLabel = nil,
+    searchBox = nil,
+    searchMode = false,
+    searchResults = {},
+    searchToken = 0,
+    teleportBtn = nil,
+    rendered = false,
+}
+
+Explorer.PROPERTY_LIST = {
+    { "BasePart", {
+        "Position", "Size", "CFrame", "Orientation", "Anchored", "CanCollide", "CanTouch",
+        "Transparency", "Reflectance", "Material", "Color", "BrickColor", "Massless", "AssemblyLinearVelocity",
+    } },
+    { "Model", { "PrimaryPart", "WorldPivot", "ModelStreamingMode" } },
+    { "Player", { "DisplayName", "UserId", "Team", "Character", "AccountAge", "CameraMode" } },
+    { "Humanoid", { "Health", "MaxHealth", "WalkSpeed", "JumpPower", "JumpHeight", "HipHeight", "RigType" } },
+    { "Camera", { "FieldOfView", "CameraType", "CameraSubject", "CFrame" } },
+    { "ValueBase", { "Value" } },
+    { "GuiObject", { "Visible", "Position", "Size", "AbsolutePosition", "AbsoluteSize", "BackgroundTransparency", "ZIndex" } },
+    { "BaseScript", { "Enabled", "RunContext", "Disabled" } },
+    { "Sound", { "SoundId", "Volume", "Playing", "Looped", "PlaybackSpeed" } },
+    { "Attachment", { "Position", "Orientation", "WorldPosition", "Visible" } },
+    { "Tool", { "RequiresHandle", "CanBeDropped", "Enabled" } },
+    { "Team", { "TeamColor", "Score" } },
+    { "Texture", { "Texture", "StudsPerTileU", "StudsPerTileV" } },
+    { "Decal", { "Texture", "Transparency", "ZIndex" } },
+}
+
+function Explorer.children(inst)
+    local cache = Explorer.state.childCache
+    local cached = cache[inst]
+    if cached then
+        return cached
+    end
+    local ok, kids = pcall(function()
+        return inst:GetChildren()
+    end)
+    if not ok or type(kids) ~= "table" then
+        kids = {}
+    end
+    pcall(table.sort, kids, function(a, b)
+        local an = T.safeName(a)
+        local bn = T.safeName(b)
+        local al = string.lower(an)
+        local bl = string.lower(bn)
+        if al == bl then
+            if an == bn then
+                return T.className(a) < T.className(b)
+            end
+            return an < bn
+        end
+        return al < bl
+    end)
+    cache[inst] = kids
+    return kids
+end
+
+function Explorer.fmtValue(v)
+    local tv = type(v)
+    if tv == "string" then return v end
+    if tv == "number" then return T.fmtNum(v) end
+    if tv == "boolean" or tv == "nil" then return tostring(v) end
+    if T.rtype(v) == "Instance" then return T.fullName(v) end
+    local ok, s = pcall(T.luaValue, v, 0, {})
+    if ok and type(s) == "string" then return s end
+    return tostring(v)
+end
+
+function Explorer.safeProp(inst, prop)
+    local ok, v = pcall(function()
+        return inst[prop]
+    end)
+    if ok then return v, true end
+    return nil, false
+end
+
+function Explorer.addProp(scroll, order, key, valueText)
+    local row = UI.new("Frame", {
+        BackgroundColor3 = UI.THEME.panel2,
+        BackgroundTransparency = 0.55,
+        BorderSizePixel = 0,
+        Size = UDim2.new(1, 0, 0, 24),
+        LayoutOrder = order,
+        ZIndex = 3,
+        Parent = scroll,
+    })
+    UI.corner(row, 6)
+    UI.label(row, tostring(key), UDim2.new(0, 8, 0, 0), UDim2.new(0, 110, 1, 0), {
+        textSize = 11,
+        color = UI.THEME.muted,
+        truncate = Enum.TextTruncate.AtEnd,
+    })
+    UI.label(row, tostring(valueText), UDim2.new(0, 120, 0, 0), UDim2.new(1, -128, 1, 0), {
+        textSize = 11,
+        truncate = Enum.TextTruncate.AtEnd,
+        mono = true,
+    })
+    return row
+end
+
+function Explorer.addSection(scroll, order, title)
+    local lbl = UI.label(scroll, tostring(title), UDim2.new(0, 2, 0, 22), UDim2.new(1, -4, 0, 18), {
+        bold = true,
+        textSize = 11,
+        color = UI.THEME.accent,
+        order = order,
+    })
+    return lbl
+end
+
+function Explorer.renderInspector(inst)
+    local scroll = Explorer.state.inspectorScroll
+    if not scroll then return end
+    UI.clearScroll(scroll)
+    if not inst then
+        UI.label(scroll, "Select an instance in the tree.", UDim2.new(0, 0, 0, 0), UDim2.new(1, 0, 0, 24), {
+            textSize = 12,
+            color = UI.THEME.muted,
+            LayoutOrder = 1,
+        })
+        return
+    end
+    local order = 0
+    local function nextOrder()
+        order = order + 1
+        return order
+    end
+
+    local header = UI.new("Frame", {
+        BackgroundTransparency = 1,
+        Size = UDim2.new(1, 0, 0, 26),
+        LayoutOrder = nextOrder(),
+        ZIndex = 3,
+        Parent = scroll,
+    })
+    UI.label(header, T.safeName(inst), UDim2.new(0, 2, 0, 0), UDim2.new(1, -110, 1, 0), {
+        bold = true,
+        textSize = 15,
+        truncate = Enum.TextTruncate.AtEnd,
+    })
+    local clsChip = UI.label(header, T.className(inst), UDim2.new(1, -104, 0, 3), UDim2.new(0, 102, 0, 20), {
+        textSize = 10,
+        color = UI.THEME.text,
+        align = Enum.TextXAlignment.Center,
+        bg = UI.THEME.panel2,
+        bgTransparency = 0.1,
+    })
+    UI.corner(clsChip, 6)
+
+    Explorer.addSection(scroll, nextOrder(), "Properties")
+    local generic = { "Name", "ClassName", "Parent", "Archivable", "ChildCount" }
+    local seenKeys = {}
+    for _, key in ipairs(generic) do
+        seenKeys[key] = true
+        local val, ok = Explorer.safeProp(inst, key)
+        if ok then
+            Explorer.addProp(scroll, nextOrder(), key, Explorer.fmtValue(val))
+        end
+    end
+    for _, entry in ipairs(Explorer.PROPERTY_LIST) do
+        local cls = entry[1]
+        local props = entry[2]
+        local okIs, isA = pcall(function()
+            return inst:IsA(cls)
+        end)
+        if okIs and isA then
+            for _, key in ipairs(props) do
+                if not seenKeys[key] then
+                    seenKeys[key] = true
+                    local val, ok = Explorer.safeProp(inst, key)
+                    if ok and val ~= nil then
+                        Explorer.addProp(scroll, nextOrder(), key, Explorer.fmtValue(val))
+                    end
+                end
+            end
+        end
+    end
+
+    local okA, attrs = pcall(function()
+        return inst:GetAttributes()
+    end)
+    local attrKeys = {}
+    if okA and type(attrs) == "table" then
+        for k in pairs(attrs) do
+            attrKeys[#attrKeys + 1] = k
+        end
+        table.sort(attrKeys, function(a, b)
+            return tostring(a) < tostring(b)
+        end)
+    end
+    Explorer.addSection(scroll, nextOrder(), "Attributes (" .. tostring(#attrKeys) .. ")")
+    if #attrKeys == 0 then
+        Explorer.addProp(scroll, nextOrder(), "-", "(none)")
+    else
+        for _, k in ipairs(attrKeys) do
+            local v = attrs[k]
+            local vs
+            local okV, s = pcall(T.luaValue, v, 0, {})
+            vs = (okV and s) or tostring(v)
+            Explorer.addProp(scroll, nextOrder(), tostring(k), vs)
+        end
+    end
+
+    local okT, tags = pcall(function()
+        return inst:GetTags()
+    end)
+    local tagList = {}
+    if okT and type(tags) == "table" then
+        for _, tag in ipairs(tags) do
+            tagList[#tagList + 1] = tostring(tag)
+        end
+    end
+    Explorer.addSection(scroll, nextOrder(), "Tags (" .. tostring(#tagList) .. ")")
+    Explorer.addProp(scroll, nextOrder(), "tags", #tagList > 0 and table.concat(tagList, ", ") or "(none)")
+end
+
+function Explorer.select(inst, skipRender)
+    Explorer.state.selected = inst
+    if Explorer.state.pathLabel then
+        Explorer.state.pathLabel.Text = inst and T.fullName(inst) or "no selection"
+    end
+    if Explorer.state.teleportBtn then
+        local isPart = false
+        if inst then
+            local ok = pcall(function()
+                isPart = inst:IsA("BasePart")
+            end)
+            isPart = ok and isPart
+        end
+        Explorer.state.teleportBtn.Visible = isPart
+    end
+    Explorer.renderInspector(inst)
+    if not skipRender then
+        Explorer.renderTree()
+    end
+end
+
+function Explorer.makeRow(scroll, order, inst, depth, selected, arrowState, indentBase)
+    local row = UI.new("TextButton", {
+        Text = "",
+        AutoButtonColor = false,
+        BackgroundColor3 = selected and UI.THEME.accent or UI.THEME.panel2,
+        BackgroundTransparency = selected and 0.72 or 1,
+        BorderSizePixel = 0,
+        Size = UDim2.new(1, 0, 0, 22),
+        LayoutOrder = order,
+        ZIndex = 3,
+        Parent = scroll,
+    })
+    row.MouseEnter:Connect(function()
+        if not selected then
+            row.BackgroundTransparency = 0.82
+            row.BackgroundColor3 = UI.THEME.panel2
+        end
+    end)
+    row.MouseLeave:Connect(function()
+        if not selected then
+            row.BackgroundTransparency = 1
+        end
+    end)
+    local x = (indentBase or 4) + depth * 14
+    if arrowState == "expanded" or arrowState == "collapsed" then
+        local arrow = UI.new("TextButton", {
+            Text = arrowState == "expanded" and "v" or ">",
+            Font = Enum.Font.GothamBold,
+            TextSize = 10,
+            TextColor3 = UI.THEME.muted,
+            BackgroundTransparency = 1,
+            AutoButtonColor = true,
+            Size = UDim2.fromOffset(16, 20),
+            Position = UDim2.new(0, x, 0, 1),
+            ZIndex = 5,
+            Parent = row,
+        })
+        arrow.MouseButton1Click:Connect(function()
+            local expanded = Explorer.state.expanded
+            if expanded[inst] then
+                expanded[inst] = nil
+            else
+                expanded[inst] = true
+            end
+            Explorer.renderTree()
+        end)
+    else
+        UI.label(row, "-", UDim2.new(0, x, 0, 1), UDim2.fromOffset(16, 20), {
+            textSize = 10,
+            color = UI.THEME.muted,
+            align = Enum.TextXAlignment.Center,
+        })
+    end
+    UI.label(row, T.safeName(inst), UDim2.new(0, x + 18, 0, 1), UDim2.new(1, -(x + 18) - 108, 0, 20), {
+        textSize = 12,
+        truncate = Enum.TextTruncate.AtEnd,
+    })
+    UI.label(row, T.className(inst), UDim2.new(1, -104, 0, 1), UDim2.new(0, 100, 0, 20), {
+        textSize = 10,
+        color = UI.THEME.muted,
+        align = Enum.TextXAlignment.Right,
+        truncate = Enum.TextTruncate.AtEnd,
+    })
+    row.MouseButton1Click:Connect(function()
+        Explorer.select(inst)
+    end)
+    return row
+end
+
+function Explorer.renderTree()
+    local scroll = Explorer.state.rowsScroll
+    if not scroll then return end
+    UI.clearScroll(scroll)
+    if Explorer.state.searchMode then
+        Explorer.renderSearchRows()
+        return
+    end
+    local expanded = Explorer.state.expanded
+    expanded[game] = true
+    local stack = { { inst = game, depth = 0 } }
+    local order = 0
+    local truncated = false
+    while #stack > 0 do
+        if order >= MAX_TREE_ROWS then
+            truncated = true
+            break
+        end
+        local entry = table.remove(stack)
+        local inst = entry.inst
+        local depth = entry.depth
+        order = order + 1
+        local kids = Explorer.children(inst)
+        local state = "leaf"
+        if #kids > 0 then
+            state = expanded[inst] and "expanded" or "collapsed"
+        end
+        Explorer.makeRow(scroll, order, inst, depth, Explorer.state.selected == inst, state)
+        if expanded[inst] and #kids > 0 then
+            for i = #kids, 1, -1 do
+                stack[#stack + 1] = { inst = kids[i], depth = depth + 1 }
+            end
+        end
+    end
+    if truncated then
+        order = order + 1
+        UI.label(scroll, ">> truncated at " .. tostring(MAX_TREE_ROWS) .. " rows - use search to find deeper nodes", UDim2.new(0, 0, 0, 0), UDim2.new(1, 0, 0, 22), {
+            textSize = 11,
+            color = UI.THEME.warn,
+            LayoutOrder = order,
+        })
+    end
+    Explorer.state.rendered = true
+end
+
+function Explorer.renderSearchRows()
+    local scroll = Explorer.state.rowsScroll
+    UI.clearScroll(scroll)
+    local results = Explorer.state.searchResults
+    if #results == 0 then
+        UI.label(scroll, "No matches (name / class, capped at " .. tostring(MAX_SEARCH_ROWS) .. ").", UDim2.new(0, 0, 0, 0), UDim2.new(1, 0, 0, 24), {
+            textSize = 12,
+            color = UI.THEME.muted,
+            LayoutOrder = 1,
+        })
+        return
+    end
+    for i, inst in ipairs(results) do
+        Explorer.makeSearchRow(scroll, i, inst)
+    end
+end
+
+function Explorer.makeSearchRow(scroll, order, inst)
+    local row = UI.new("TextButton", {
+        Text = "",
+        AutoButtonColor = false,
+        BackgroundColor3 = UI.THEME.panel2,
+        BackgroundTransparency = 0.5,
+        BorderSizePixel = 0,
+        Size = UDim2.new(1, 0, 0, 34),
+        LayoutOrder = order,
+        ZIndex = 3,
+        Parent = scroll,
+    })
+    UI.corner(row, 7)
+    UI.label(row, T.safeName(inst), UDim2.new(0, 8, 0, 2), UDim2.new(1, -110, 0, 16), {
+        textSize = 12,
+        truncate = Enum.TextTruncate.AtEnd,
+    })
+    UI.label(row, T.className(inst), UDim2.new(1, -102, 0, 3), UDim2.new(0, 94, 0, 14), {
+        textSize = 10,
+        color = UI.THEME.muted,
+        align = Enum.TextXAlignment.Right,
+        truncate = Enum.TextTruncate.AtEnd,
+    })
+    UI.label(row, T.fullName(inst), UDim2.new(0, 8, 0, 17), UDim2.new(1, -16, 0, 14), {
+        textSize = 10,
+        color = UI.THEME.muted,
+        truncate = Enum.TextTruncate.AtEnd,
+    })
+    row.MouseButton1Click:Connect(function()
+        Explorer.reveal(inst)
+    end)
+end
+
+function Explorer.reveal(inst)
+    local expanded = Explorer.state.expanded
+    local chain = {}
+    local node = inst
+    local guard = 0
+    while node and guard < 2000 do
+        chain[#chain + 1] = node
+        local ok, parent = pcall(function()
+            return node.Parent
+        end)
+        if not ok then break end
+        if parent == nil then break end
+        node = parent
+        guard = guard + 1
+    end
+    for i = 1, #chain do
+        expanded[chain[i]] = true
+    end
+    Explorer.state.searchMode = false
+    Explorer.state.searchResults = {}
+    Explorer.state.searchToken = Explorer.state.searchToken + 1
+    if Explorer.state.searchBox then
+        Explorer.state.searchBox.Text = ""
+    end
+    Explorer.select(inst)
+end
+
+function Explorer.refresh()
+    Explorer.state.childCache = {}
+    Explorer.renderTree()
+    if Explorer.state.selected then
+        Explorer.renderInspector(Explorer.state.selected)
+    end
+    Explorer.state.rendered = true
+    UI.setStatus("Explorer refreshed")
+end
+
+function Explorer.search(query)
+    query = tostring(query or "")
+    Explorer.state.searchToken = Explorer.state.searchToken + 1
+    local token = Explorer.state.searchToken
+    if query == "" then
+        Explorer.state.searchMode = false
+        Explorer.state.searchResults = {}
+        Explorer.renderTree()
+        UI.setStatus("Explorer tree")
+        return
+    end
+    local needle = string.lower(query)
+    Explorer.state.searchMode = true
+    Explorer.state.searchResults = {}
+    Explorer.renderSearchRows()
+    UI.label(Explorer.state.rowsScroll, "Searching for \"" .. query .. "\" ...", UDim2.new(0, 0, 0, 0), UDim2.new(1, 0, 0, 24), {
+        textSize = 12,
+        color = UI.THEME.muted,
+        LayoutOrder = 2,
+    })
+    UI.setStatus("Searching: " .. query)
+    task.spawn(function()
+        local results = {}
+        local stack = { game }
+        local visited = 0
+        while #stack > 0 and #results < MAX_SEARCH_ROWS and visited < MAX_SCAN_VISITED do
+            if not ALIVE or Explorer.state.searchToken ~= token then return end
+            local node = table.remove(stack)
+            visited = visited + 1
+            if node ~= game then
+                local nameOk = string.find(string.lower(T.safeName(node)), needle, 1, true) ~= nil
+                local classOk = string.find(string.lower(T.className(node)), needle, 1, true) ~= nil
+                if nameOk or classOk then
+                    results[#results + 1] = node
+                end
+            end
+            local okKids, kids = pcall(function()
+                return node:GetChildren()
+            end)
+            if okKids and kids then
+                for i = #kids, 1, -1 do
+                    stack[#stack + 1] = kids[i]
+                end
+            end
+            if visited % 400 == 0 then
+                task.wait()
+            end
+        end
+        if not ALIVE or Explorer.state.searchToken ~= token then return end
+        Explorer.state.searchResults = results
+        if Explorer.state.searchMode then
+            Explorer.renderSearchRows()
+        end
+        UI.setStatus(string.format("Search \"%s\": %d match(es) in %d instances", query, #results, visited))
+    end)
+end
+
+function Explorer.copySelected(text, label)
+    local inst = Explorer.state.selected
+    if not inst then
+        UI.notify("No selection", "Pick an instance in the tree first", "warn")
+        return
+    end
+    T.copy(text, label)
+end
+
+function Explorer.teleportSelected()
+    local inst = Explorer.state.selected
+    if not inst then
+        UI.notify("No selection", "Pick a BasePart first", "warn")
+        return
+    end
+    local okIs, isPart = pcall(function()
+        return inst:IsA("BasePart")
+    end)
+    if not (okIs and isPart) then
+        UI.notify("Not a BasePart", "Teleport works on Parts / MeshParts / etc.", "warn")
+        return
+    end
+    local char = LOCAL_PLAYER and LOCAL_PLAYER.Character
+    if not char then
+        UI.notify("No character", "Character is not spawned yet", "warn")
+        return
+    end
+    local target = inst.CFrame + Vector3.new(0, 4, 0)
+    local ok, err = pcall(function()
+        char:PivotTo(target)
+    end)
+    if ok then
+        UI.notify("Teleported", T.fullName(inst), "ok")
+    else
+        UI.notify("Teleport failed", tostring(err), "error")
+    end
+end
+
+function Explorer.build(page)
+    UI.label(page, "Explorer", UDim2.new(0, 0, 0, 0), UDim2.new(0, 200, 0, 22), {
+        bold = true,
+        textSize = 16,
+    })
+    local searchBox = UI.textBox(page, "Search name / class - Enter", UDim2.new(0, 0, 0, 28), UDim2.fromOffset(248, 30), {
+        onSubmit = function(text)
+            Explorer.search(text)
+        end,
+    })
+    Explorer.state.searchBox = searchBox
+    UI.button(page, "Refresh", UDim2.new(0, 256, 0, 28), UDim2.fromOffset(72, 30), {
+        onClick = function()
+            Explorer.refresh()
+        end,
+    })
+    UI.button(page, "Copy Path", UDim2.new(0, 336, 0, 28), UDim2.fromOffset(86, 30), {
+        onClick = function()
+            local inst = Explorer.state.selected
+            if not inst then
+                UI.notify("No selection", "Pick an instance first", "warn")
+                return
+            end
+            T.copy(T.fullName(inst), T.fullName(inst))
+        end,
+    })
+    UI.button(page, "Copy Lua Path", UDim2.new(0, 430, 0, 28), UDim2.fromOffset(104, 30), {
+        onClick = function()
+            local inst = Explorer.state.selected
+            if not inst then
+                UI.notify("No selection", "Pick an instance first", "warn")
+                return
+            end
+            T.copy(T.luaInstancePath(inst), T.luaInstancePath(inst))
+        end,
+    })
+    local tpBtn = UI.button(page, "Teleport", UDim2.new(0, 542, 0, 28), UDim2.fromOffset(84, 30), {
+        bg = Color3.fromRGB(36, 58, 92),
+        onClick = function()
+            Explorer.teleportSelected()
+        end,
+    })
+    tpBtn.Visible = false
+    Explorer.state.teleportBtn = tpBtn
+
+    local pathLabel = UI.label(page, "game", UDim2.new(0, 2, 0, 62), UDim2.new(1, -4, 0, 16), {
+        textSize = 11,
+        color = UI.THEME.muted,
+        truncate = Enum.TextTruncate.AtEnd,
+    })
+    Explorer.state.pathLabel = pathLabel
+
+    local rowsScroll = UI.scroll(page, UDim2.new(0, 0, 0, 82), UDim2.new(0, 420, 0, 398), { gap = 1 })
+    Explorer.state.rowsScroll = rowsScroll
+    local inspScroll = UI.scroll(page, UDim2.new(0, 428, 0, 82), UDim2.new(0, 290, 0, 398), { gap = 4 })
+    Explorer.state.inspectorScroll = inspScroll
+
+    Explorer.state.expanded[game] = true
+    Explorer.renderInspector(nil)
+    Explorer.renderTree()
+    UI.pageHooks["Explorer"] = function()
+        if not Explorer.state.rendered then
+            Explorer.renderTree()
+        end
+    end
+end
+
+
+-- ---------------------------------------------------------------- scripts tab UI
+
+Scripts.ui = {
+    list = nil,
+    preview = nil,
+    info = nil,
+    filter = "",
+    selectedIndex = nil,
+}
+
+function Scripts.infoText()
+    local withSrc, withoutSrc, bytes = Scripts.counts()
+    return string.format("%d scripts  |  %d with source  |  %d failed  |  %d cached bytes", #Scripts.state.items, withSrc, withoutSrc, bytes)
+end
+
+function Scripts.updateInfo()
+    if Scripts.ui.info then
+        Scripts.ui.info.Text = Scripts.infoText()
+    end
+end
+
+function Scripts.showItem(index)
+    Scripts.ui.selectedIndex = index
+    local it = Scripts.state.items[index]
+    if not it then
+        Scripts.ui.preview.set("")
+        return
+    end
+    if it.source then
+        Scripts.ui.preview.set(it.source)
+    else
+        Scripts.ui.preview.set("-- no source extracted\n-- path: " .. it.path .. "\n-- class: " .. tostring(it.class) .. "\n-- reason: " .. tostring(it.error or "unknown"))
+    end
+end
+
+function Scripts.makeRow(scroll, order, index, item, selected)
+    local row = UI.new("TextButton", {
+        Text = "",
+        AutoButtonColor = false,
+        BackgroundColor3 = selected and UI.THEME.accent or UI.THEME.panel2,
+        BackgroundTransparency = selected and 0.72 or 0.5,
+        BorderSizePixel = 0,
+        Size = UDim2.new(1, 0, 0, 24),
+        LayoutOrder = order,
+        ZIndex = 3,
+        Parent = scroll,
+    })
+    UI.corner(row, 6)
+    local color = item.source and UI.THEME.text or UI.THEME.muted
+    UI.label(row, T.shortText(item.path, 70), UDim2.new(0, 8, 0, 0), UDim2.new(1, -86, 1, 0), {
+        textSize = 11,
+        color = color,
+        truncate = Enum.TextTruncate.AtEnd,
+    })
+    UI.label(row, (item.source and tostring(item.bytes) .. "b" or "FAIL"), UDim2.new(1, -76, 0, 0), UDim2.new(0, 70, 1, 0), {
+        textSize = 10,
+        color = item.source and UI.THEME.muted or UI.THEME.bad,
+        align = Enum.TextXAlignment.Right,
+    })
+    row.MouseButton1Click:Connect(function()
+        Scripts.ui.selectedIndex = index
+        Scripts.showItem(index)
+        Scripts.refreshList()
+    end)
+end
+
+function Scripts.refreshList()
+    local list = Scripts.ui.list
+    if not list then return end
+    UI.clearScroll(list)
+    local items = Scripts.state.items
+    if #items == 0 then
+        UI.label(list, "No scripts scanned yet. Press Scan Game Scripts.", UDim2.new(0, 0, 0, 0), UDim2.new(1, 0, 0, 26), {
+            textSize = 12,
+            color = UI.THEME.muted,
+            wrap = true,
+            LayoutOrder = 1,
+        })
+        Scripts.updateInfo()
+        return
+    end
+    local filter = string.lower(Scripts.ui.filter or "")
+    local order = 0
+    for i = 1, #items do
+        local it = items[i]
+        local match = true
+        if filter ~= "" then
+            match = string.find(string.lower(it.path), filter, 1, true) ~= nil
+                or string.find(string.lower(tostring(it.class)), filter, 1, true) ~= nil
+        end
+        if match then
+            order = order + 1
+            if order <= 400 then
+                Scripts.makeRow(list, order, i, it, Scripts.ui.selectedIndex == i)
+            end
+        end
+    end
+    if order > 400 then
+        UI.label(list, "... " .. tostring(order - 400) .. " more matches (filter to narrow)", UDim2.new(0, 0, 0, 0), UDim2.new(1, 0, 0, 22), {
+            textSize = 11,
+            color = UI.THEME.warn,
+            LayoutOrder = 50000,
+        })
+    elseif order == 0 then
+        UI.label(list, "No scripts match the filter.", UDim2.new(0, 0, 0, 0), UDim2.new(1, 0, 0, 24), {
+            textSize = 12,
+            color = UI.THEME.muted,
+            LayoutOrder = 1,
+        })
+    end
+    Scripts.updateInfo()
+end
+
+function Scripts.scanUI()
+    if Scripts.state.scanning then
+        UI.notify("Scan running", "Script scan is already in progress", "info")
+        return
+    end
+    UI.setStatus("Scanning scripts...")
+    task.spawn(function()
+        local ok, resOrErr = Scripts.scan(function(count, path)
+            if count % 5 == 0 then
+                UI.setStatus(string.format("Scanning scripts: %d found  (%s)", count, T.shortText(path, 48)))
+            end
+        end)
+        if not ALIVE then return end
+        if ok then
+            Scripts.ui.selectedIndex = nil
+            Scripts.refreshList()
+            if Scripts.ui.preview then Scripts.ui.preview.set("") end
+            UI.setStatus(string.format("Script scan done: %d scripts, %d bytes cached (visited %d)", #Scripts.state.items, Scripts.state.totalBytes, Scripts.state.visited))
+            UI.notify("Script scan done", #Scripts.state.items .. " script containers found", "ok")
+        else
+            UI.setStatus("Script scan failed: " .. tostring(resOrErr))
+            UI.notify("Script scan failed", tostring(resOrErr), "error")
+        end
+    end)
+end
+
+function Scripts.dumpAllUI()
+    task.spawn(function()
+        local ok = Dump.runExclusive("Dump all scripts", function()
+            Scripts.dumpAllInternal()
+        end)
+        if not ALIVE then return end
+        if ok then
+            Scripts.refreshList()
+            UI.setStatus("Scripts dumped -> " .. FS.scriptsFolder() .. "/")
+            UI.notify("Scripts dumped", FS.scriptsFolder() .. "/", "ok")
+        end
+    end)
+end
+
+function Scripts.buildUI(page)
+    UI.label(page, "Scripts", UDim2.new(0, 0, 0, 0), UDim2.new(0, 200, 0, 22), {
+        bold = true,
+        textSize = 16,
+    })
+    UI.button(page, "Scan Game Scripts", UDim2.new(0, 0, 0, 28), UDim2.fromOffset(132, 30), {
+        bg = Color3.fromRGB(36, 58, 92),
+        onClick = function()
+            Scripts.scanUI()
+        end,
+    })
+    UI.button(page, "Dump All", UDim2.new(0, 140, 0, 28), UDim2.fromOffset(86, 30), {
+        bg = Color3.fromRGB(36, 96, 76),
+        onClick = function()
+            Scripts.dumpAllUI()
+        end,
+    })
+    UI.textBox(page, "Filter scripts - Enter", UDim2.new(0, 234, 0, 28), UDim2.fromOffset(220, 30), {
+        onSubmit = function(text)
+            Scripts.ui.filter = text
+            Scripts.refreshList()
+        end,
+    })
+
+    local info = UI.label(page, Scripts.infoText(), UDim2.new(0, 0, 0, 64), UDim2.new(1, 0, 0, 16), {
+        textSize = 11,
+        color = UI.THEME.muted,
+        truncate = Enum.TextTruncate.AtEnd,
+    })
+    Scripts.ui.info = info
+
+    local list = UI.scroll(page, UDim2.new(0, 0, 0, 86), UDim2.new(0, 320, 0, 394), { gap = 3 })
+    Scripts.ui.list = list
+
+    UI.button(page, "Copy Source", UDim2.new(0, 328, 0, 86), UDim2.fromOffset(120, 26), {
+        textSize = 11,
+        onClick = function()
+            local it = Scripts.state.items[Scripts.ui.selectedIndex or 0]
+            if not it or not it.source then
+                UI.notify("No source", "Select a script with source first", "warn")
+                return
+            end
+            T.copy(it.source, "source of " .. T.shortText(it.path, 40))
+        end,
+    })
+    UI.button(page, "Save This Script", UDim2.new(0, 456, 0, 86), UDim2.fromOffset(120, 26), {
+        textSize = 11,
+        onClick = function()
+            local idx = Scripts.ui.selectedIndex
+            if not idx then
+                UI.notify("No selection", "Pick a script from the list", "warn")
+                return
+            end
+            Scripts.dumpSingle(idx)
+        end,
+    })
+    UI.button(page, "Copy Path", UDim2.new(0, 584, 0, 86), UDim2.fromOffset(100, 26), {
+        textSize = 11,
+        onClick = function()
+            local it = Scripts.state.items[Scripts.ui.selectedIndex or 0]
+            if not it then
+                UI.notify("No selection", "Pick a script from the list", "warn")
+                return
+            end
+            T.copy(it.path, it.path)
+        end,
+    })
+    local preview = UI.textView(page, UDim2.new(0, 328, 0, 118), UDim2.new(0, 390, 0, 362))
+    Scripts.ui.preview = preview
+    preview.set("-- Select a script on the left to preview its source.\n-- Dump All writes:\n--   " .. FS.scriptsFolder() .. "/<NNN>_<path>.lua\n--   " .. FS.scriptsFolder() .. "/scripts_index.txt\n--   " .. FS.scriptsFolder() .. "/all_scripts.txt")
+
+    Scripts.refreshList()
+    UI.pageHooks["Scripts"] = function()
+        Scripts.updateInfo()
+    end
+end
+
+-- ---------------------------------------------------------------- remotes tab UI
+
+Remotes.ui = {
+    list = nil,
+    spyList = nil,
+    toggleBtn = nil,
+    countLabel = nil,
+    filterBox = nil,
+    selected = nil,
+    items = nil,
+    scanning = false,
+    argsBox = nil,
+    fireBtn = nil,
+    selectedLabel = nil,
+    resultLabel = nil,
+    spyHooked = false,
+}
+
+function Remotes.updateCount()
+    if not Remotes.ui.countLabel then return end
+    local total = Remotes.ui.items and #Remotes.ui.items or 0
+    Remotes.ui.countLabel.Text = string.format("%d remotes | %d calls", total, #Spy.state.calls)
+end
+
+function Remotes.refreshSpyButton()
+    local btn = Remotes.ui.toggleBtn
+    if not btn then return end
+    if Spy.state.enabled then
+        btn.Text = "Spy: ON"
+        btn.BackgroundColor3 = Color3.fromRGB(36, 120, 84)
+    else
+        btn.Text = "Spy: OFF"
+        btn.BackgroundColor3 = UI.THEME.panel2
+    end
+end
+
+function Remotes.makeRemoteRow(scroll, order, item, selected)
+    local row = UI.new("TextButton", {
+        Text = "",
+        AutoButtonColor = false,
+        BackgroundColor3 = selected and UI.THEME.accent or UI.THEME.panel2,
+        BackgroundTransparency = selected and 0.72 or 0.5,
+        BorderSizePixel = 0,
+        Size = UDim2.new(1, 0, 0, 30),
+        LayoutOrder = order,
+        ZIndex = 3,
+        Parent = scroll,
+    })
+    UI.corner(row, 6)
+    local last = Spy.state.lastByRemote[item.inst]
+    UI.label(row, T.shortText(item.path, 60), UDim2.new(0, 8, 0, 1), UDim2.new(1, -86, 0, 14), {
+        textSize = 11,
+        truncate = Enum.TextTruncate.AtEnd,
+    })
+    UI.label(row, item.class .. (last and ("  |  " .. last.method) or ""), UDim2.new(0, 8, 0, 15), UDim2.new(1, -64, 0, 13), {
+        textSize = 10,
+        color = last and UI.THEME.good or UI.THEME.muted,
+        truncate = Enum.TextTruncate.AtEnd,
+    })
+    UI.label(row, last and "spied" or "idle", UDim2.new(1, -58, 0, 0), UDim2.new(0, 52, 1, 0), {
+        textSize = 10,
+        color = last and UI.THEME.good or UI.THEME.muted,
+        align = Enum.TextXAlignment.Right,
+    })
+    row.MouseButton1Click:Connect(function()
+        Remotes.ui.selected = item
+        if Remotes.ui.selectedLabel then
+            Remotes.ui.selectedLabel.Text = item.path .. "  [" .. item.class .. "]"
+        end
+        if Remotes.ui.fireBtn then
+            local isFn = item.class == "RemoteFunction" or item.class == "BindableFunction"
+            Remotes.ui.fireBtn.Text = isFn and "Invoke" or "Fire"
+        end
+        if Remotes.ui.resultLabel then
+            Remotes.ui.resultLabel.Text = ""
+        end
+        Remotes.refreshList()
+    end)
+    return row
+end
+
+function Remotes.refreshList()
+    local list = Remotes.ui.list
+    if not list then return end
+    UI.clearScroll(list)
+    local filter = ""
+    if Remotes.ui.filterBox then
+        filter = string.lower(Remotes.ui.filterBox.Text or "")
+    end
+    local items = Remotes.ui.items
+    if not items then
+        UI.label(list, Remotes.ui.scanning and "Scanning remotes..." or "Press Rescan to find RemoteEvents / RemoteFunctions / Bindables.", UDim2.new(0, 0, 0, 0), UDim2.new(1, 0, 0, 40), {
+            textSize = 12,
+            color = UI.THEME.muted,
+            wrap = true,
+            LayoutOrder = 1,
+        })
+        Remotes.updateCount()
+        return
+    end
+    local order = 0
+    for _, item in ipairs(items) do
+        local match = true
+        if filter ~= "" then
+            match = string.find(string.lower(item.path), filter, 1, true) ~= nil
+                or string.find(string.lower(item.class), filter, 1, true) ~= nil
+        end
+        if match then
+            order = order + 1
+            if order <= 300 then
+                Remotes.makeRemoteRow(list, order, item, Remotes.ui.selected == item)
+            end
+        end
+    end
+    if order == 0 then
+        UI.label(list, "No remotes match.", UDim2.new(0, 0, 0, 0), UDim2.new(1, 0, 0, 24), {
+            textSize = 12,
+            color = UI.THEME.muted,
+            LayoutOrder = 1,
+        })
+    end
+    Remotes.updateCount()
+end
+
+function Remotes.rescanUI()
+    if Remotes.ui.scanning then return end
+    Remotes.ui.scanning = true
+    Remotes.refreshList()
+    UI.setStatus("Scanning remotes...")
+    task.spawn(function()
+        local ok, res = pcall(Remotes.scan)
+        Remotes.ui.scanning = false
+        if not ALIVE then return end
+        if ok then
+            Remotes.ui.items = res
+            Remotes.ui.selected = nil
+            Remotes.refreshList()
+            UI.setStatus(string.format("Remote scan done: %d remotes", #res))
+        else
+            Remotes.ui.items = {}
+            Remotes.refreshList()
+            UI.setStatus("Remote scan failed: " .. tostring(res))
+            UI.notify("Remote scan failed", tostring(res), "error")
+        end
+    end)
+end
+
+function Remotes.renderSpy()
+    local list = Remotes.ui.spyList
+    if not list then return end
+    UI.clearScroll(list)
+    local calls = Spy.state.calls
+    if #calls == 0 then
+        UI.label(list, "No calls captured. Turn Spy ON, then play the game or press a remote.", UDim2.new(0, 0, 0, 0), UDim2.new(1, 0, 0, 40), {
+            textSize = 12,
+            color = UI.THEME.muted,
+            wrap = true,
+            LayoutOrder = 1,
+        })
+        Remotes.updateCount()
+        return
+    end
+    local limit = math.min(#calls, 250)
+    for i = 1, limit do
+        local c = calls[i]
+        local row = UI.new("TextButton", {
+            Text = "",
+            AutoButtonColor = false,
+            BackgroundColor3 = UI.THEME.panel2,
+            BackgroundTransparency = 0.5,
+            BorderSizePixel = 0,
+            Size = UDim2.new(1, 0, 0, 34),
+            LayoutOrder = i,
+            ZIndex = 3,
+            Parent = list,
+        })
+        UI.corner(row, 6)
+        local title = string.format("[%s]  %s  -  %s.%s", c.clock, c.method, tostring(c.class), T.shortText(Maker.shortLabel(c.path), 34))
+        UI.label(row, title, UDim2.new(0, 8, 0, 1), UDim2.new(1, -44, 0, 15), {
+            textSize = 11,
+            truncate = Enum.TextTruncate.AtEnd,
+        })
+        UI.label(row, "(" .. (c.argsCode ~= "" and c.argsCode or "") .. ")" .. (c.complete and "" or "  [truncated]"), UDim2.new(0, 8, 0, 16), UDim2.new(1, -16, 0, 16), {
+            textSize = 10,
+            color = UI.THEME.muted,
+            mono = true,
+            truncate = Enum.TextTruncate.AtEnd,
+        })
+        UI.label(row, "copy", UDim2.new(1, -44, 0, 1), UDim2.new(0, 38, 0, 14), {
+            textSize = 10,
+            color = UI.THEME.accent,
+            align = Enum.TextXAlignment.Right,
+        })
+        row.MouseButton1Click:Connect(function()
+            T.copy(c.snippet, string.format("%s %s", c.method, Maker.shortLabel(c.path)))
+        end)
+    end
+    if #calls > limit then
+        UI.label(list, "... " .. tostring(#calls - limit) .. " older calls hidden", UDim2.new(0, 0, 0, 0), UDim2.new(1, 0, 0, 22), {
+            textSize = 11,
+            color = UI.THEME.warn,
+            LayoutOrder = 9999,
+        })
+    end
+    Remotes.updateCount()
+end
+
+function Remotes.fireSelected()
+    local item = Remotes.ui.selected
+    if not item then
+        UI.notify("No remote selected", "Click a remote in the left list", "warn")
+        return
+    end
+    local inst = item.inst
+    local okParent, parent = pcall(function()
+        return inst.Parent
+    end)
+    if not okParent or parent == nil then
+        UI.notify("Remote gone", "That instance is no longer in the game", "error")
+        return
+    end
+    local method
+    if item.class == "RemoteFunction" then
+        method = "InvokeServer"
+    elseif item.class == "BindableEvent" then
+        method = "Fire"
+    elseif item.class == "BindableFunction" then
+        method = "Invoke"
+    else
+        method = "FireServer"
+    end
+    local argsText = Remotes.ui.argsBox.Text or ""
+    local args = { n = 0 }
+    if argsText ~= "" then
+        if type(loadstring) ~= "function" then
+            UI.notify("No loadstring", "Executor cannot parse args text", "error")
+            return
+        end
+        local chunk, err = loadstring("return " .. argsText)
+        if type(chunk) ~= "function" then
+            UI.notify("Args syntax error", tostring(err), "error")
+            return
+        end
+        local okEval, packed = pcall(function()
+            return T.packArgs(chunk())
+        end)
+        if not okEval then
+            UI.notify("Args evaluate error", tostring(packed), "error")
+            return
+        end
+        args = packed
+    end
+    local unpackFn = table.unpack or unpack
+    local result
+    if method == "InvokeServer" or method == "Invoke" then
+        local okInvoke, packedResult = pcall(function()
+            return T.packArgs(inst[method](inst, unpackFn(args, 1, args.n)))
+        end)
+        if okInvoke then
+            local parts = {}
+            for i = 1, packedResult.n do
+                parts[#parts + 1] = Explorer.fmtValue(packedResult[i])
+            end
+            result = "OK: " .. (#parts > 0 and table.concat(parts, ", ") or "(no return values)")
+        else
+            result = "ERR: " .. tostring(packedResult)
+        end
+    else
+        local okFire, errFire = pcall(function()
+            inst[method](inst, unpackFn(args, 1, args.n))
+        end)
+        result = okFire and ("OK: " .. method .. " sent with " .. tostring(args.n) .. " arg(s)") or ("ERR: " .. tostring(errFire))
+    end
+    if Remotes.ui.resultLabel then
+        Remotes.ui.resultLabel.Text = result
+        Remotes.ui.resultLabel.TextColor3 = (string.sub(result, 1, 2) == "OK") and UI.THEME.good or UI.THEME.bad
+    end
+    Dump.logLine(string.format("[fire] %s:%s(%s) -> %s", item.path, method, argsText, result))
+end
+
+function Remotes.buildUI(page)
+    UI.label(page, "Remotes", UDim2.new(0, 0, 0, 0), UDim2.new(0, 200, 0, 22), {
+        bold = true,
+        textSize = 16,
+    })
+    local toggleBtn = UI.button(page, "Spy: OFF", UDim2.new(0, 0, 0, 28), UDim2.fromOffset(100, 30), {
+        bold = true,
+        bg = Color3.fromRGB(36, 120, 84),
+        onClick = function()
+            if Spy.state.enabled then
+                Spy.stop()
+                UI.setStatus("Remote spy disabled")
+            else
+                if Spy.start() then
+                    UI.setStatus("Remote spy enabled - calls are captured into the list")
+                end
+            end
+            Remotes.refreshSpyButton()
+        end,
+    })
+    Remotes.ui.toggleBtn = toggleBtn
+
+    UI.button(page, "Clear", UDim2.new(0, 106, 0, 28), UDim2.fromOffset(64, 30), {
+        onClick = function()
+            Spy.clear()
+            Remotes.renderSpy()
+            UI.setStatus("Spy log cleared")
+        end,
+    })
+    UI.button(page, "Copy Log", UDim2.new(0, 176, 0, 28), UDim2.fromOffset(84, 30), {
+        onClick = function()
+            local text = Spy.logText()
+            T.copy(text, string.format("%d spy calls copied", #Spy.state.calls))
+        end,
+    })
+    UI.button(page, "Save Log", UDim2.new(0, 266, 0, 28), UDim2.fromOffset(82, 30), {
+        onClick = function()
+            if not FS.canWrite() then
+                UI.notify("No writefile", "Copy Log works without it", "warn")
+                return
+            end
+            FS.ensureFolder(FS.placeFolder())
+            local ok, err = Spy.dumpLog()
+            if ok then
+                UI.notify("Spy log saved", FS.placeFolder() .. "/spy_log.txt", "ok")
+                UI.setStatus("Spy log saved -> " .. FS.placeFolder() .. "/spy_log.txt")
+            else
+                UI.notify("Save failed", tostring(err), "error")
+            end
+        end,
+    })
+    UI.button(page, "Rescan", UDim2.new(0, 354, 0, 28), UDim2.fromOffset(74, 30), {
+        onClick = function()
+            Remotes.rescanUI()
+        end,
+    })
+    local filterBox = UI.textBox(page, "Filter remotes", UDim2.new(0, 434, 0, 28), UDim2.fromOffset(146, 30), {
+        onSubmit = function()
+            Remotes.refreshList()
+        end,
+    })
+    Remotes.ui.filterBox = filterBox
+
+    local countLabel = UI.label(page, "0 remotes | 0 calls", UDim2.new(0, 586, 0, 28), UDim2.new(1, -586, 0, 30), {
+        textSize = 11,
+        color = UI.THEME.muted,
+        align = Enum.TextXAlignment.Right,
+        truncate = Enum.TextTruncate.AtEnd,
+    })
+    Remotes.ui.countLabel = countLabel
+
+    local list = UI.scroll(page, UDim2.new(0, 0, 0, 66), UDim2.new(0, 296, 0, 414), { gap = 3 })
+    Remotes.ui.list = list
+
+    local spyList = UI.scroll(page, UDim2.new(0, 304, 0, 66), UDim2.new(0, 414, 0, 268), { gap = 3 })
+    Remotes.ui.spyList = spyList
+    Remotes.ui.renderedCount = 0
+
+    local selectedLabel = UI.label(page, "No remote selected", UDim2.new(0, 306, 0, 340), UDim2.new(0, 412, 0, 16), {
+        textSize = 11,
+        color = UI.THEME.muted,
+        truncate = Enum.TextTruncate.AtEnd,
+    })
+    Remotes.ui.selectedLabel = selectedLabel
+
+    local argsBox = UI.textBox(page, "args: \"hello\", 1, true   (leave empty for no args)", UDim2.new(0, 304, 0, 360), UDim2.new(0, 290, 0, 30), {
+        onSubmit = function()
+            Remotes.fireSelected()
+        end,
+    })
+    Remotes.ui.argsBox = argsBox
+    local fireBtn = UI.button(page, "Fire", UDim2.new(0, 600, 0, 360), UDim2.fromOffset(118, 30), {
+        bg = Color3.fromRGB(36, 58, 92),
+        onClick = function()
+            Remotes.fireSelected()
+        end,
+    })
+    Remotes.ui.fireBtn = fireBtn
+
+    local resultLabel = UI.label(page, "", UDim2.new(0, 306, 0, 398), UDim2.new(0, 412, 0, 34), {
+        textSize = 11,
+        color = UI.THEME.muted,
+        wrap = true,
+        truncate = Enum.TextTruncate.AtEnd,
+    })
+    Remotes.ui.resultLabel = resultLabel
+
+    Remotes.refreshSpyButton()
+    Remotes.renderSpy()
+    Remotes.refreshList()
+
+    UI.pageHooks["Remotes"] = function()
+        Remotes.refreshSpyButton()
+        Remotes.updateCount()
+        if not Remotes.ui.items and not Remotes.ui.scanning then
+            Remotes.rescanUI()
+        end
+    end
+
+    task.spawn(function()
+        while ALIVE do
+            if Spy.state.dirty then
+                Spy.state.dirty = false
+                pcall(Remotes.renderSpy)
+            end
+            task.wait(0.25)
+        end
+    end)
+end
+
+
+-- ---------------------------------------------------------------- auto maker tab UI
+
+Maker.ui = {
+    list = nil,
+    info = nil,
+    preview = nil,
+}
+
+function Maker.updateInfo()
+    if Maker.ui.info then
+        Maker.ui.info.Text = string.format("%d selected  /  %d scored  /  %d remotes",
+            Maker.selectedCount(), #Maker.state.items, Maker.state.totalRemotes or 0)
+    end
+end
+
+function Maker.makePickRow(scroll, order, index, item)
+    local row = UI.new("TextButton", {
+        Text = "",
+        AutoButtonColor = false,
+        BackgroundColor3 = UI.THEME.panel2,
+        BackgroundTransparency = item.selected and 0.35 or 0.6,
+        BorderSizePixel = 0,
+        Size = UDim2.new(1, 0, 0, 38),
+        LayoutOrder = order,
+        ZIndex = 3,
+        Parent = scroll,
+    })
+    UI.corner(row, 7)
+    local mark = UI.label(row, item.selected and "[x]" or "[ ]", UDim2.new(0, 8, 0, 2), UDim2.fromOffset(28, 16), {
+        textSize = 12,
+        bold = true,
+        color = item.selected and UI.THEME.accent or UI.THEME.muted,
+        mono = true,
+    })
+    UI.label(row, Maker.shortLabel(item.path), UDim2.new(0, 38, 0, 2), UDim2.new(1, -108, 0, 16), {
+        textSize = 12,
+        truncate = Enum.TextTruncate.AtEnd,
+        bold = item.selected,
+    })
+    UI.label(row, string.format("score %+d", item.score or 0), UDim2.new(1, -66, 0, 2), UDim2.new(0, 58, 0, 16), {
+        textSize = 11,
+        align = Enum.TextXAlignment.Right,
+        color = (item.score or 0) > 0 and UI.THEME.good or UI.THEME.muted,
+    })
+    local last = Spy.state.lastByRemote[item.inst]
+    local sub = item.path .. (last and ("  |  spied " .. tostring(last.method)) or "")
+    UI.label(row, sub, UDim2.new(0, 38, 0, 19), UDim2.new(1, -46, 0, 15), {
+        textSize = 10,
+        color = UI.THEME.muted,
+        truncate = Enum.TextTruncate.AtEnd,
+    })
+    row.MouseButton1Click:Connect(function()
+        Maker.toggle(index)
+    end)
+    return row
+end
+
+function Maker.renderList()
+    local list = Maker.ui.list
+    if not list then return end
+    UI.clearScroll(list)
+    if not Maker.state.scanned then
+        UI.label(list, "No scan yet.\nPress Scan & Score to walk the game and rank remotes by farm-likelihood.", UDim2.new(0, 0, 0, 0), UDim2.new(1, 0, 0, 44), {
+            textSize = 12,
+            color = UI.THEME.muted,
+            wrap = true,
+            LayoutOrder = 1,
+        })
+        Maker.updateInfo()
+        return
+    end
+    if #Maker.state.items == 0 then
+        UI.label(list, "No RemoteEvent / RemoteFunction remotes were found in this game.", UDim2.new(0, 0, 0, 0), UDim2.new(1, 0, 0, 40), {
+            textSize = 12,
+            color = UI.THEME.muted,
+            wrap = true,
+            LayoutOrder = 1,
+        })
+        Maker.updateInfo()
+        return
+    end
+    for i, item in ipairs(Maker.state.items) do
+        Maker.makePickRow(list, i, i, item)
+    end
+    Maker.updateInfo()
+end
+
+function Maker.scanUI()
+    UI.setStatus("Scoring remotes for auto farm...")
+    task.spawn(function()
+        local ok, pool, total = pcall(Maker.analyze)
+        if not ALIVE then return end
+        if not ok then
+            UI.setStatus("Auto Maker scan failed: " .. tostring(pool))
+            UI.notify("Auto Maker scan failed", tostring(pool), "error")
+            return
+        end
+        Maker.renderList()
+        UI.setStatus(string.format("Auto Maker: %d candidates from %d remotes, %d selected", pool, total, Maker.selectedCount()))
+        if pool == 0 then
+            UI.notify("No candidates", "No remotes matched the farm heuristics", "warn")
+        else
+            UI.notify("Remotes scored", string.format("%d candidates, top %d selected", pool, Maker.selectedCount()), "ok")
+        end
+    end)
+end
+
+function Maker.buildUI(page)
+    UI.label(page, "Auto Maker", UDim2.new(0, 0, 0, 0), UDim2.new(0, 240, 0, 22), {
+        bold = true,
+        textSize = 16,
+    })
+    UI.button(page, "Scan & Score", UDim2.new(0, 0, 0, 28), UDim2.fromOffset(108, 30), {
+        bg = Color3.fromRGB(36, 58, 92),
+        onClick = function()
+            Maker.scanUI()
+        end,
+    })
+    UI.button(page, "Select Top", UDim2.new(0, 114, 0, 28), UDim2.fromOffset(82, 30), {
+        onClick = function()
+            if not Maker.state.scanned then
+                UI.notify("Scan first", "Press Scan & Score", "warn")
+                return
+            end
+            Maker.selectTop()
+        end,
+    })
+    UI.button(page, "Clear", UDim2.new(0, 202, 0, 28), UDim2.fromOffset(64, 30), {
+        onClick = function()
+            Maker.clearSelection()
+        end,
+    })
+    UI.button(page, "Generate Auto Farm", UDim2.new(0, 272, 0, 28), UDim2.fromOffset(150, 30), {
+        bold = true,
+        bg = Color3.fromRGB(36, 110, 82),
+        onClick = function()
+            Maker.generate()
+        end,
+    })
+    UI.button(page, "Copy Script", UDim2.new(0, 428, 0, 28), UDim2.fromOffset(96, 30), {
+        onClick = function()
+            if not Maker.state.generatedCode or Maker.state.generatedCode == "" then
+                UI.notify("Nothing generated", "Press Generate Auto Farm first", "warn")
+                return
+            end
+            T.copy(Maker.state.generatedCode, "generated auto farm script")
+        end,
+    })
+    local info = UI.label(page, "", UDim2.new(0, 532, 0, 28), UDim2.new(1, -532, 0, 30), {
+        textSize = 11,
+        color = UI.THEME.muted,
+        align = Enum.TextXAlignment.Right,
+        truncate = Enum.TextTruncate.AtEnd,
+    })
+    Maker.ui.info = info
+
+    UI.label(page, "Spy captures real args first (Remotes tab > Spy: ON), then Scan & Score ranks remotes. Tick picks (max 25), press Generate -> saves autofarm_generated.lua, copies to clipboard, previews on the right.",
+        UDim2.new(0, 0, 0, 62), UDim2.new(1, 0, 0, 30), {
+            textSize = 11,
+            color = UI.THEME.muted,
+            wrap = true,
+        })
+
+    local list = UI.scroll(page, UDim2.new(0, 0, 0, 96), UDim2.new(0, 346, 0, 384), { gap = 3 })
+    Maker.ui.list = list
+
+    local preview = UI.textView(page, UDim2.new(0, 354, 0, 96), UDim2.new(0, 364, 0, 384))
+    Maker.ui.preview = preview
+    preview.set("-- Auto Maker\n-- 1. Optional: Remotes tab > Spy: ON, play the game so real args are captured\n-- 2. Press Scan & Score\n-- 3. Tick / untick remotes (max " .. tostring(MAX_SELECTED_REMOTES) .. ")\n-- 4. Press Generate Auto Farm\n--    -> UltraDumper/" .. T.placeId() .. "/autofarm_generated.lua\n--    -> copied to clipboard + previewed here")
+
+    Maker.onChanged = function()
+        Maker.renderList()
+        Maker.updateInfo()
+    end
+    Maker.onGenerated = function()
+        if Maker.ui.preview then
+            Maker.ui.preview.set(Maker.state.preview or "")
+        end
+        Maker.updateInfo()
+    end
+    Maker.ui.previewSet = true
+    Maker.renderList()
+    UI.pageHooks["Auto Maker"] = function()
+        Maker.updateInfo()
+    end
+end
+
+-- ---------------------------------------------------------------- dump tab UI
+
+Dump.ui = {
+    logView = nil,
+}
+
+function Dump.requireWrite(label)
+    if FS.canWrite() then
+        return true
+    end
+    UI.notify("No writefile", "This executor cannot write files - use Copy instead", "warn")
+    Dump.logLine("[" .. tostring(label) .. "] skipped: executor has no writefile/appendfile")
+    return false
+end
+
+function Dump.buildUI(page)
+    UI.label(page, "Dump", UDim2.new(0, 0, 0, 0), UDim2.new(0, 200, 0, 22), {
+        bold = true,
+        textSize = 16,
+    })
+    UI.button(page, "Full Dump", UDim2.new(0, 0, 0, 28), UDim2.fromOffset(106, 32), {
+        bold = true,
+        bg = Color3.fromRGB(36, 110, 82),
+        onClick = function()
+            if not Dump.requireWrite("Full dump") then return end
+            task.spawn(function()
+                local ok = Dump.runExclusive("Full dump", Dump.fullInternal)
+                if ok and ALIVE then
+                    UI.setStatus("Full dump done -> " .. FS.placeFolder() .. "/")
+                    UI.notify("Full dump done", FS.placeFolder() .. "/", "ok")
+                end
+            end)
+        end,
+    })
+    UI.button(page, "Dump Game Tree", UDim2.new(0, 114, 0, 28), UDim2.fromOffset(124, 32), {
+        onClick = function()
+            if not Dump.requireWrite("Tree dump") then return end
+            task.spawn(function()
+                local ok = Dump.runExclusive("Tree dump", Dump.treeInternal)
+                if ok and ALIVE then
+                    UI.setStatus("Tree dump done -> " .. FS.placeFolder() .. "/tree.txt")
+                    UI.notify("Tree dump done", FS.placeFolder() .. "/tree.txt", "ok")
+                end
+            end)
+        end,
+    })
+    UI.button(page, "Dump Remotes", UDim2.new(0, 246, 0, 28), UDim2.fromOffset(108, 32), {
+        onClick = function()
+            if not Dump.requireWrite("Remotes dump") then return end
+            task.spawn(function()
+                local ok = Dump.runExclusive("Remotes dump", Remotes.dumpInternal)
+                if ok and ALIVE then
+                    UI.setStatus("Remotes dump done -> " .. FS.placeFolder() .. "/remotes.txt")
+                    UI.notify("Remotes dump done", FS.placeFolder() .. "/remotes.txt", "ok")
+                end
+            end)
+        end,
+    })
+    UI.button(page, "Dump Spy Log", UDim2.new(0, 362, 0, 28), UDim2.fromOffset(104, 32), {
+        onClick = function()
+            if not Dump.requireWrite("Spy log dump") then return end
+            task.spawn(function()
+                local ok = Dump.runExclusive("Spy log dump", function()
+                    local written, err = Spy.dumpLog()
+                    if not written then
+                        error(tostring(err))
+                    end
+                end)
+                if ok and ALIVE then
+                    UI.setStatus("Spy log saved -> " .. FS.placeFolder() .. "/spy_log.txt")
+                    UI.notify("Spy log saved", FS.placeFolder() .. "/spy_log.txt", "ok")
+                end
+            end)
+        end,
+    })
+    UI.button(page, "Copy Capabilities", UDim2.new(0, 474, 0, 28), UDim2.fromOffset(134, 32), {
+        onClick = function()
+            T.copy(Cap.text(), "capability readout")
+        end,
+    })
+
+    local folderNote = "Output: " .. FS.placeFolder() .. "/   |   writefile: " .. (Cap.has("writefile") and "yes" or "no")
+        .. "   |   decompile: " .. (Cap.has("decompile") and "yes" or "no")
+    UI.label(page, folderNote, UDim2.new(0, 0, 0, 66), UDim2.new(1, 0, 0, 16), {
+        textSize = 11,
+        color = UI.THEME.muted,
+        truncate = Enum.TextTruncate.AtEnd,
+    })
+
+    local view = UI.textView(page, UDim2.new(0, 0, 0, 90), UDim2.new(1, 0, 1, -90))
+    Dump.ui.logView = view
+    UI.logBox = view.box
+    UI.logLines = {}
+    for _, line in ipairs(Dump.log) do
+        UI.logLines[#UI.logLines + 1] = line
+    end
+    view.box.Text = table.concat(UI.logLines, "\n")
+end
+
+-- ---------------------------------------------------------------- settings tab UI
+
+function UI.buildSettings(page)
+    UI.label(page, "Settings", UDim2.new(0, 0, 0, 0), UDim2.new(0, 200, 0, 22), {
+        bold = true,
+        textSize = 16,
+    })
+
+    UI.label(page, "Controls", UDim2.new(0, 0, 0, 34), UDim2.new(0, 330, 0, 16), {
+        bold = true,
+        textSize = 11,
+        color = UI.THEME.accent,
+    })
+    UI.label(page,
+        "RightShift  toggles the window open / hidden.\n"
+        .. "Floating \"UD\" button  drag to move, tap to reopen the window.\n"
+        .. "Header  drag to move the window anywhere on screen.\n"
+        .. "\"-" .. "\"  hides the window.   \"x\"  unloads the script, restores the namecall hook, destroys the GUI.\n"
+        .. "Re-executing the script tears the old instance down first (getgenv().UltraDumper).",
+        UDim2.new(0, 0, 0, 54), UDim2.new(0, 330, 0, 118), {
+            textSize = 12,
+            color = UI.THEME.text,
+            wrap = true,
+            valign = Enum.TextYAlignment.Top,
+        })
+
+    UI.label(page, "Output", UDim2.new(0, 0, 0, 178), UDim2.new(0, 330, 0, 16), {
+        bold = true,
+        textSize = 11,
+        color = UI.THEME.accent,
+    })
+    UI.label(page,
+        "Root: " .. OUTPUT_ROOT .. "/" .. T.placeId() .. "/\n"
+        .. "  scripts/<NNN>_<path>.lua + scripts_index.txt + all_scripts.txt\n"
+        .. "  tree.txt  (structure + attributes JSON + tags)\n"
+        .. "  remotes.txt  (remote inventory + last spied call)\n"
+        .. "  spy_log.txt  (captured remote calls as runnable snippets)\n"
+        .. "  autofarm_generated.lua  (Auto Maker output)\n"
+        .. "  capabilities.txt + dump_log.txt\n"
+        .. "writefile: " .. (Cap.has("writefile") and "available" or "missing - clipboard fallback only"),
+        UDim2.new(0, 0, 0, 198), UDim2.new(0, 330, 0, 112), {
+            textSize = 11,
+            color = UI.THEME.muted,
+            wrap = true,
+            valign = Enum.TextYAlignment.Top,
+        })
+
+    UI.label(page, "About", UDim2.new(0, 0, 0, 312), UDim2.new(0, 330, 0, 16), {
+        bold = true,
+        textSize = 11,
+        color = UI.THEME.accent,
+    })
+    local jobId = "?"
+    pcall(function()
+        jobId = tostring(game.JobId)
+    end)
+    UI.label(page,
+        "Ultra Dumper v" .. SCRIPT_VERSION .. " - single file, no HTTP dependencies.\n"
+        .. "Executor: " .. T.executorName() .. "\n"
+        .. "PlaceId: " .. T.placeId() .. "   JobId: " .. T.shortText(jobId, 18) .. "\n"
+        .. "Decompiler: " .. (Cap.has("decompile") and "decompile()" or "none, .Source only")
+        .. "   Bytecode: " .. (Cap.has("getscriptbytecode") and "yes" or "no"),
+        UDim2.new(0, 0, 0, 332), UDim2.new(0, 330, 0, 86), {
+            textSize = 11,
+            color = UI.THEME.muted,
+            wrap = true,
+            valign = Enum.TextYAlignment.Top,
+        })
+
+    UI.button(page, "Hide Window", UDim2.new(0, 0, 0, 430), UDim2.fromOffset(150, 32), {
+        onClick = function()
+            UI.toggle(false)
+        end,
+    })
+    UI.button(page, "Destroy / Unload", UDim2.new(0, 158, 0, 430), UDim2.fromOffset(160, 32), {
+        bg = Color3.fromRGB(120, 40, 48),
+        onClick = function()
+            if UI.onClose then UI.onClose() end
+        end,
+    })
+
+    local caps = UI.textView(page, UDim2.new(0, 342, 0, 34), UDim2.new(0, 376, 0, 428))
+    caps.set(Cap.text())
+    UI.capsView = caps
+end
+
+
+-- ---------------------------------------------------------------- init + destroy
+
+local API = {
+    Version = SCRIPT_VERSION,
+}
+
+local function destroy()
+    if not ALIVE then return end
+    ALIVE = false
+    pcall(Spy.stop)
+    for _, conn in ipairs(UI.connections) do
+        pcall(function()
+            conn:Disconnect()
+        end)
+    end
+    UI.connections = {}
+    if UI.screen then
+        pcall(function()
+            UI.screen:Destroy()
+        end)
+        UI.screen = nil
+    end
+    UI.main = nil
+    UI.shadow = nil
+    UI.floatBtn = nil
+    UI.toastHolder = nil
+    UI.logBox = nil
+    if type(getgenv) == "function" then
+        pcall(function()
+            if getgenv().UltraDumper == API then
+                getgenv().UltraDumper = nil
+            end
+        end)
+    end
+end
+
+API.Destroy = destroy
+
+if type(getgenv) == "function" then
+    pcall(function()
+        local old = getgenv().UltraDumper
+        if type(old) == "table" and type(old.Destroy) == "function" then
+            old.Destroy()
+        end
+    end)
+end
+
+local okBuild, errBuild = pcall(UI.build)
+if not okBuild then
+    warn("[UltraDumper] UI build failed: " .. tostring(errBuild))
+    pcall(destroy)
+else
+    UI.onClose = destroy
+
+    UI.pageHooks["Settings"] = function()
+        if UI.capsView then
+            UI.capsView.set(Cap.text())
+        end
+    end
+
+    UI.track(UserInputService.InputBegan:Connect(function(input, gameProcessed)
+        if gameProcessed then return end
+        if input.KeyCode == TOGGLE_KEY then
+            UI.toggle()
+        end
+    end))
+
+    Dump.logLine(string.format("Ultra Dumper v%s ready - place %s - %s", SCRIPT_VERSION, T.placeId(), T.executorName()))
+    UI.setStatus("Ready - RightShift toggles the window")
+
+    if type(getgenv) == "function" then
+        pcall(function()
+            getgenv().UltraDumper = API
+        end)
+    end
+end
+

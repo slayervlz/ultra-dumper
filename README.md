@@ -1,0 +1,162 @@
+# Ultra Dumper
+
+Single-file Roblox executor tool inspired by Dex-style explorers. It combines a lazy game explorer, a script dumper, a remote inventory / spy, an auto-farm script maker, and a full dump writer.
+
+Original implementation. No code copied from `DataExplorer.lua` or Dex.
+
+## Load
+
+Raw (main):
+
+```lua
+loadstring(game:HttpGet("https://raw.githubusercontent.com/kirty65/ultra-dumper/main/ultra_dumper.lua"))()
+```
+
+jsDelivr fallback:
+
+```lua
+loadstring(game:HttpGet("https://cdn.jsdelivr.net/gh/kirty65/ultra-dumper@main/ultra_dumper.lua"))()
+```
+
+The script is a single file: [`ultra_dumper.lua`](ultra_dumper.lua).
+
+## Controls
+
+| Input | Action |
+|---|---|
+| `RightShift` | Show / hide the window |
+| Floating `UD` button | Drag to move, tap to reopen the window |
+| Header drag | Move the window |
+| `-` | Hide the window |
+| `x` | Unload the script, restore the remote spy hook, destroy the GUI |
+
+Re-running the script tears down the previous instance first through `getgenv().UltraDumper`.
+
+## Tabs
+
+### Explorer
+
+- Lazy tree rooted at `game`, children sorted by name.
+- Expand / collapse nodes, capped at 400 visible rows.
+- Search by instance name or class name, capped at 300 results.
+- Inspector shows common properties, class-specific properties, attributes, and tags.
+- Copy path (`game.Workspace.Part`), copy Lua path (`game.Workspace:FindFirstChild("Part")`), and teleport to a selected `BasePart`.
+
+### Scripts
+
+- Scans every `LuaSourceContainer` (`Script`, `LocalScript`, `ModuleScript`).
+- Source extraction chain: `.Source`, then `decompile(script)`, then `decompile(getscriptbytecode(script))`.
+- Per-script preview, filter, copy source, save one script, or dump all scripts.
+- Saves `scripts/<NNN>_<path>.lua`, `scripts/scripts_index.txt`, and `scripts/all_scripts.txt`.
+
+### Remotes
+
+- Lists `RemoteEvent`, `RemoteFunction`, `UnreliableRemoteEvent`, `BindableEvent`, and `BindableFunction`.
+- Remote spy hooks `__namecall` through `hookmetamethod` and records `FireServer`, `InvokeServer`, `Fire`, and `Invoke` calls.
+- Captured arguments are serialized as Lua literals; click a captured call to copy a runnable snippet.
+- Manual fire / invoke panel accepts an argument list such as `"hello", 1, true`.
+- Spy log can be copied or saved as `spy_log.txt`.
+
+### Auto Maker
+
+- Scores discovered remotes using farm-related name tokens, class bonuses, and spy hits.
+- Select up to 25 remotes, then generate a standalone auto-farm starter script.
+- The generated script is saved to `autofarm_generated.lua`, copied to the clipboard, and previewed.
+- Generated script includes:
+  - Draggable dark panel with `START` / `STOP`.
+  - Per-remote `ON` / `OFF` and interval `-` / `+` buttons.
+  - Replay of the last spied arguments for each remote.
+  - Starts stopped by default (`StartEnabled = false` in `CONFIG`).
+
+Recommended flow:
+
+1. Open **Remotes**, turn **Spy: ON**, then play the game so real remote calls and arguments are captured.
+2. Open **Auto Maker**, press **Scan & Score**.
+3. Tick / untick remotes (max 25).
+4. Press **Generate Auto Farm**.
+5. Paste the copied script into your executor when you want to run it, or load `autofarm_generated.lua` from your executor workspace.
+
+Without spy data, the generator still produces a working starter wired to the selected remotes, but arguments are sent as empty.
+
+### Dump
+
+- **Full Dump** writes scripts, game tree, remotes, spy log, capabilities, and a dump log in one run.
+- **Dump Game Tree** writes `tree.txt` with attributes as JSON and tags.
+- **Dump Remotes** writes `remotes.txt` with the last spied call per remote.
+- **Dump Spy Log** writes `spy_log.txt`.
+- **Copy Capabilities** copies the executor capability readout.
+
+### Settings
+
+- Executor capability list, output paths, controls reference, version info.
+- Hide window and destroy / unload buttons.
+
+## Output layout
+
+When the executor exposes `writefile` (or `appendfile`):
+
+```text
+UltraDumper/<placeId>/
+  autofarm_generated.lua
+  capabilities.txt
+  dump_log.txt
+  remotes.txt
+  spy_log.txt
+  tree.txt
+  scripts/
+    001_Workspace_Model_Script.lua
+    ...
+    scripts_index.txt
+    all_scripts.txt
+```
+
+If the executor has no `writefile`, the explorer, previews, clipboard copy, and capability readout still work. File dump buttons show a warning instead of writing.
+
+## Executor capabilities
+
+| Capability | Used for | Fallback |
+|---|---|---|
+| `writefile` / `appendfile` | Dumping scripts, tree, remotes, logs | Clipboard + in-UI preview |
+| `makefolder` / `isfolder` | Creating the output tree | Writes into the folder path as-is |
+| `decompile` | Extracting protected script source | `.Source` only |
+| `getscriptbytecode` | Second decompile path | Skipped |
+| `setclipboard` | Copy buttons, source fallback | Copy buttons report unavailable |
+| `hookmetamethod` + `getnamecallmethod` | Remote spy | Spy reports unavailable |
+| `getrawmetatable` + `setreadonly` | Raw `__namecall` fallback lookup | Hook relies on `hookmetamethod` return |
+| `checkcaller` | Ignoring our own remote calls | Records all calls |
+| `newcclosure` | Protecting the hook function | Raw closure |
+| `gethui` | Mounting the GUI | `CoreGui`, then `PlayerGui` |
+| `loadstring` | Parsing manual fire arguments and generated `argsSource` | Manual args disabled |
+| `protectgui` | Optional GUI protection | Skipped |
+
+## Limits
+
+- Tree rows: 400 visible; search: 300 results; tree dump: 50,000 nodes / 8 MiB.
+- Script scan: 250,000 visited instances; per-script cache: 1 MiB; total cache: 16 MiB; `all_scripts.txt`: 16 MiB.
+- Spy: 400 calls kept in memory; argument strings capped at 2,000 chars; nesting depth 6; 24 table items.
+- Auto Maker: 80 scored candidates; 25 selected remotes.
+- Output previews: 60,000 chars in the GUI. Files keep their full content up to the caps above.
+
+## Notes
+
+- Protected scripts may not decompile depending on the executor; failed entries are listed with the reason in `scripts_index.txt`.
+- Remotes fired before the spy hook is installed are not captured.
+- The auto-farm generator produces a starter wired to discovered remotes. Game-specific logic (required argument order, cooldowns, validation, quest progression) still has to be adjusted if a game rejects repeated calls.
+- Syntax checks: `ultra_dumper.lua` and the generated auto-farm template both parse with Lua 5.3 / Luau-compatible syntax. Runtime behavior depends on the executor and game; no Roblox client was available in the build environment.
+
+## Repository layout
+
+```text
+ultra_dumper.lua        assembled single-file release
+parts/                  source parts used to build the release
+README.md
+```
+
+To rebuild after editing `parts/`:
+
+```powershell
+$parts = Get-ChildItem .\parts -Filter *.lua | Sort-Object Name
+$sb = New-Object System.Text.StringBuilder
+foreach ($f in $parts) { [void]$sb.Append([IO.File]::ReadAllText($f.FullName)); [void]$sb.Append("`n") }
+[IO.File]::WriteAllText("$PWD\ultra_dumper.lua", $sb.ToString(), (New-Object System.Text.UTF8Encoding($false)))
+```

@@ -1,0 +1,77 @@
+
+-- ---------------------------------------------------------------- init + destroy
+
+local API = {
+    Version = SCRIPT_VERSION,
+}
+
+local function destroy()
+    if not ALIVE then return end
+    ALIVE = false
+    pcall(Spy.stop)
+    for _, conn in ipairs(UI.connections) do
+        pcall(function()
+            conn:Disconnect()
+        end)
+    end
+    UI.connections = {}
+    if UI.screen then
+        pcall(function()
+            UI.screen:Destroy()
+        end)
+        UI.screen = nil
+    end
+    UI.main = nil
+    UI.shadow = nil
+    UI.floatBtn = nil
+    UI.toastHolder = nil
+    UI.logBox = nil
+    if type(getgenv) == "function" then
+        pcall(function()
+            if getgenv().UltraDumper == API then
+                getgenv().UltraDumper = nil
+            end
+        end)
+    end
+end
+
+API.Destroy = destroy
+
+if type(getgenv) == "function" then
+    pcall(function()
+        local old = getgenv().UltraDumper
+        if type(old) == "table" and type(old.Destroy) == "function" then
+            old.Destroy()
+        end
+    end)
+end
+
+local okBuild, errBuild = pcall(UI.build)
+if not okBuild then
+    warn("[UltraDumper] UI build failed: " .. tostring(errBuild))
+    pcall(destroy)
+else
+    UI.onClose = destroy
+
+    UI.pageHooks["Settings"] = function()
+        if UI.capsView then
+            UI.capsView.set(Cap.text())
+        end
+    end
+
+    UI.track(UserInputService.InputBegan:Connect(function(input, gameProcessed)
+        if gameProcessed then return end
+        if input.KeyCode == TOGGLE_KEY then
+            UI.toggle()
+        end
+    end))
+
+    Dump.logLine(string.format("Ultra Dumper v%s ready - place %s - %s", SCRIPT_VERSION, T.placeId(), T.executorName()))
+    UI.setStatus("Ready - RightShift toggles the window")
+
+    if type(getgenv) == "function" then
+        pcall(function()
+            getgenv().UltraDumper = API
+        end)
+    end
+end
