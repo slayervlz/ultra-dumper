@@ -149,11 +149,38 @@ If the executor has no `writefile`, the explorer, previews, clipboard copy, and 
 - The auto-farm generator produces a starter wired to discovered remotes. Arguments come from the last spied call per remote; if you never triggered the action while Spy was ON, the entry has no args and likely no-ops on the server. Game-specific cooldowns and quest progression still apply.
 - Syntax checks: `ultra_dumper.lua` and the generated auto-farm template both parse with Lua 5.3 / Luau-compatible syntax. Runtime behavior depends on the executor and game; no Roblox client was available in the build environment.
 
+## Extras
+
+### Water Mini-Game Auto Farm (`extras/water_mini_autofarm.lua`)
+
+Standalone state-driven auto player for place `139630962641651` (PourDuel water mini-games). It does not use Auto Maker or the remote spy — it reads the live `PourDuel` model attributes and fires the real `ReplicatedStorage.PourShared.Remotes.Action` protocol per round.
+
+Load:
+
+```lua
+loadstring(game:HttpGet("https://raw.githubusercontent.com/kirty65/ultra-dumper/main/extras/water_mini_autofarm.lua"))()
+```
+
+Usage:
+
+1. Sit at a PourDuel table seat (the seat part's `Owner` attribute equals your `UserId`).
+2. Be in a round; the panel shows the live status and `sent N` counter.
+3. `AUTO: ON` / `AUTO: OFF` toggles firing; drag the panel by its header. Re-running the loadstring destroys the previous instance via `getgenv().WaterMiniAutoFarm`.
+
+What it drives:
+
+- `vote` — picks `pour`, else `sink`, else `random`, else the first non-`flood` mode; honours `VoteLock` and `VoteEnds`, one vote per round/VoteEnds.
+- `start` / `stop` — simulates the client pour model (`Model.step`, glass flow, `Mod` turbo 1.8, `Ice` schedule, sink `dip`) and picks the longest hold that lands inside `Config.Target` (aim ~0.68, or sink total ~0.60 capped at load 0.640) without crossing the `PourLimit` written on PlayerGui. `stop` uses the planned `heldSteps * Pour.step`.
+- `mini` — pump (beat timing from `PumpMath.judge`), line (press + release solved against the moving `MiniMath.lineAt` target through glass `hAt`), color (cumulative base-5 prefix), splash (first `go` observation, clamped to `Config.Minis.splash.minRt`), balloon (pass at ~1.9 s), plug (open holes from the local seat part's `PlugOpen` bitmask), penguin (first tile whose `IceMath.melt` keeps the center), cups (slot from `finalSlots` inverse permutation for `rows[mySeat][dry]`), roulette (`hide`/`pull` bucket/handle pick).
+
+Verified with Lua 5.3 syntax parse and a fengari mock harness (18 tests: vote/pour/stop/sink/turbo/ice/limits and all 9 minis). No live Roblox client was available in the build environment.
+
 ## Repository layout
 
 ```text
 ultra_dumper.lua        assembled single-file release
 parts/                  source parts used to build the release
+extras/                 standalone companion scripts (water_mini_autofarm.lua)
 README.md
 ```
 
