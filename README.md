@@ -29,7 +29,30 @@ jsDelivr fallback:
 loadstring(game:HttpGet("https://cdn.jsdelivr.net/gh/kirty65/ultra-dumper@main/ultra_dumper.lua"))()
 ```
 
-The script is a single file: [`ultra_dumper.lua`](ultra_dumper.lua).
+Diagnostic loader (tries raw, jsDelivr, catbox; prints the real error instead of failing silent):
+
+```lua
+local urls = {
+    "https://raw.githubusercontent.com/kirty65/ultra-dumper/main/ultra_dumper.lua?t=" .. os.time(),
+    "https://cdn.jsdelivr.net/gh/kirty65/ultra-dumper@main/ultra_dumper.lua?t=" .. os.time(),
+    "https://files.catbox.moe/lunq73.lua?t=" .. os.time(),
+}
+local src, lastErr
+for _, u in ipairs(urls) do
+    local ok, res = pcall(function() return game:HttpGet(u) end)
+    if ok and type(res) == "string" and #res > 100000 then src = res break end
+    lastErr = tostring(res)
+    warn("[UltraDumper] fetch failed: " .. u .. " -> " .. tostring(res))
+end
+if not src then error("UltraDumper: all mirrors failed: " .. tostring(lastErr), 0) end
+local fn, compErr = loadstring(src, "UltraDumper")
+if not fn then error("UltraDumper: compile failed: " .. tostring(compErr), 0) end
+local ok, runErr = pcall(fn)
+if not ok then error("UltraDumper: runtime failed: " .. tostring(runErr), 0) end
+print("[UltraDumper] loaded " .. #src .. " bytes")
+```
+
+The script is a single file: [`ultra_dumper.lua`](ultra_dumper.lua). Every load writes `UltraDumper/last_load.txt` in the executor workspace (version, place, executor, time, `ui=true/false`, or the UI build error) so a silent failure leaves evidence on disk.
 
 ## Controls
 

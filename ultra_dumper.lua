@@ -6303,8 +6303,20 @@ if type(getgenv) == "function" then
     end)
 end
 
+-- Breadcrumb on disk: the console is not always visible, so last_load.txt
+-- records whether the script actually reached init and whether the UI mounted.
+local function bootNote(status)
+    local mounted = UI.screen ~= nil
+    local line = string.format("Ultra Dumper v%s | %s | place %s | %s | %s | ui=%s\n",
+        SCRIPT_VERSION, tostring(status), tostring(T.placeId()), tostring(T.executorName()),
+        tostring(T.timestamp()), tostring(mounted))
+    pcall(FS.writeFile, OUTPUT_ROOT .. "/last_load.txt", line)
+end
+
+bootNote("init reached")
 local okBuild, errBuild = pcall(UI.build)
 if not okBuild then
+    bootNote("UI build failed: " .. tostring(errBuild))
     warn("[UltraDumper] UI build failed: " .. tostring(errBuild))
     pcall(destroy)
 else
@@ -6331,5 +6343,6 @@ else
             getgenv().UltraDumper = API
         end)
     end
+    bootNote("ready")
 end
 
