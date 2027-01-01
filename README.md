@@ -35,7 +35,7 @@ Diagnostic loader (tries raw, jsDelivr, catbox; prints the real error instead of
 local urls = {
     "https://raw.githubusercontent.com/kirty65/ultra-dumper/main/ultra_dumper.lua?t=" .. os.time(),
     "https://cdn.jsdelivr.net/gh/kirty65/ultra-dumper@main/ultra_dumper.lua?t=" .. os.time(),
-    "https://files.catbox.moe/lunq73.lua?t=" .. os.time(),
+    "https://files.catbox.moe/bmtjwy.lua?t=" .. os.time(),
 }
 local src, lastErr
 for _, u in ipairs(urls) do
