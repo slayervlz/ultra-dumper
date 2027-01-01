@@ -73,6 +73,17 @@ local PUMP = {
 local LINE_MAX_HOLD = 8.0
 local LINE_VOL_DELAY = 0.1
 
+-- Hot Balloon: fullOf() in the game client is
+-- (air + max(0, now - at) * rate) / limitMax, and the round bursts at 1.0.
+-- Passing is only safe after minHold; the server accepts the elapsed ms we send.
+local BALLOON = {
+    limitMax = 11,
+    minHold = 0.25,
+    holdTarget = 1.9,
+    safety = 0.35,
+    fireLead = 0.02,
+}
+
 -- Slap: cursor(t) = t * speed0 on the first forward segment (PourShared.Config.Slap).
 -- ULTRA zone = cursor <= 1.0 (dmg 37). Sending the planned pressAt as the remote
 -- argument makes the server compute cursor(pressAt - aim) = slapTarget exactly.
@@ -1196,17 +1207,39 @@ local function handleBalloon(now, round, st, mySeatId)
         return
     end
     local elapsed = now - at
-    local burstAt = tonumber(st.burstAt)
-    local passAt = 1.9
-    if burstAt then
-        local limit = burstAt - now
-        passAt = math.min(passAt, math.max(0.35, limit - 0.3))
+    local rate = tonumber(st.rate) or 1
+    if rate <= 0 then
+        rate = 1
     end
-    if elapsed >= passAt - 1e-6 then
+    local air = tonumber(st.air) or 0
+    local total = air + math.max(0, elapsed) * rate
+    -- Seconds from now until the balloon reaches limitMax / bursts.
+    local burstIn = (BALLOON.limitMax - total) / rate
+    local burstAt = tonumber(st.burstAt)
+    if burstAt and burstAt > at then
+        local deadline = burstAt + (tonumber(st.wait) or 0) - now
+        if deadline < burstIn then
+            burstIn = deadline
+        end
+    end
+    if burstIn < 0 then
+        burstIn = 0
+    end
+    -- Hold for cash when there is room; otherwise pass as soon as the
+    -- 0.25s minHold allows, always leaving `safety` for the action to land.
+    local passElapsed = elapsed + burstIn - BALLOON.safety
+    if passElapsed > BALLOON.holdTarget then
+        passElapsed = BALLOON.holdTarget
+    end
+    local minPass = BALLOON.minHold + BALLOON.fireLead
+    if passElapsed < minPass then
+        passElapsed = minPass
+    end
+    if elapsed >= passElapsed - 1e-6 then
         local pick = math.max(1, math.floor((elapsed + 1e-6) * 1000))
         if fireMini(round, st.n, pick) then
             m.sent = true
-            S.status = string.format("balloon pass %dms", pick)
+            S.status = string.format("balloon pass %dms (air %.1f rate %.2f)", pick, total, rate)
         end
     end
 end
@@ -1691,7 +1724,7 @@ local function buildUi()
 
         local Window = Library:CreateWindow({
             Title = "Water Mini Auto Farm",
-            Author = "by kirty65  -  v4",
+            Author = "by kirty65  -  v5",
             Icon = "~",
             Footer = "RightShift to hide  -  Water Minigames! auto farm + Auto Slap",
             Size = UDim2.fromOffset(720, 520),
@@ -1810,7 +1843,7 @@ local function buildUi()
         local okNotify, errNotify = pcall(function()
             Library:Notify({
                 Title = "Water Mini Auto Farm",
-                Description = "v4 loaded - random vote, exact mini timing, ULTRA Auto Slap. RightShift toggles.",
+                Description = "v5 loaded - random vote, exact mini timing, adaptive balloon pass, ULTRA Auto Slap. RightShift toggles.",
                 Time = 4,
             })
         end)
